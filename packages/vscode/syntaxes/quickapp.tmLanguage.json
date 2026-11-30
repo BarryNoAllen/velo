@@ -1,0 +1,48 @@
+{
+	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+	"name": "Quick App",
+	"scopeName": "source.quickapp",
+	"patterns": [
+		{ "include": "#template" },
+		{ "include": "#style" },
+		{ "include": "#script" }
+	],
+	"repository": {
+		"template": {
+			"begin": "(<)(template)(\\s[^>]*)?(>)",
+			"end": "(</)(template)(\\s*)(>)",
+			"beginCaptures": {
+				"2": { "name": "entity.name.tag.quickapp" }
+			},
+			"endCaptures": {
+				"2": { "name": "entity.name.tag.quickapp" }
+			},
+			"contentName": "text.html.basic",
+			"patterns": [{ "include": "text.html.basic" }]
+		},
+		"style": {
+			"begin": "(<)(style)(\\s[^>]*)?(>)",
+			"end": "(</)(style)(\\s*)(>)",
+			"beginCaptures": {
+				"2": { "name": "entity.name.tag.quickapp" }
+			},
+			"endCaptures": {
+				"2": { "name": "entity.name.tag.quickapp" }
+			},
+			"contentName": "source.css",
+			"patterns": [{ "include": "source.css" }]
+		},
+		"script": {
+			"begin": "(<)(script)(\\s[^>]*)?(>)",
+			"end": "(</)(script)(\\s*)(>)",
+			"beginCaptures": {
+				"2": { "name": "entity.name.tag.quickapp" }
+			},
+			"endCaptures": {
+				"2": { "name": "entity.name.tag.quickapp" }
+			},
+			"contentName": "source.js",
+			"patterns": [{ "include": "source.js" }]
+		}
+	}
+}

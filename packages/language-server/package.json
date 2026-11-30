@@ -1,0 +1,26 @@
+{
+	"name": "@velo/language-server",
+	"version": "0.0.1",
+	"private": true,
+	"main": "dist/index.js",
+	"types": "out/index.d.ts",
+	"scripts": {
+		"build": "tsc -b && node scripts/build.mjs",
+		"watch": "concurrently -n tsc,bundle -c blue,green \"tsc -b --watch --preserveWatchOutput\" \"node scripts/build.mjs --watch\""
+	},
+	"dependencies": {
+		"@velo/language-core": "workspace:*",
+		"@velo/language-service": "workspace:*",
+		"@volar/language-core": "2.4.31",
+		"@volar/language-server": "2.4.31",
+		"@volar/typescript": "2.4.31",
+		"typescript": "^5.7.0",
+		"volar-service-css": "0.0.68",
+		"volar-service-html": "0.0.68",
+		"volar-service-typescript": "0.0.68",
+		"vscode-uri": "^3.0.8"
+	},
+	"devDependencies": {
+		"esbuild": "^0.25.0"
+	}
+}

@@ -1,0 +1,10 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"rootDir": "src",
+		"outDir": "out",
+		"tsBuildInfoFile": "out/.tsbuildinfo"
+	},
+	"include": ["src"],
+	"references": [{ "path": "../language-core" }, { "path": "../language-service" }]
+}

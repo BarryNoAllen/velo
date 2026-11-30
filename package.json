@@ -1,53 +1,18 @@
 {
-  "name": "Velo",
-  "displayName": "Velo - Quick App Language Support",
-  "description": "Smart IntelliSense and Language Support for Quick App (.ux)",
-  "version": "0.1.0",
-  "engines": {
-    "vscode": "^1.80.0"
-  },
-  "main": "./out/main.js",
-  "activationEvents": [],
-  "contributes": {
-    "languages": [
-      {
-        "id": "ux",
-        "aliases": [
-          "UX",
-          "ux"
-        ],
-        "extensions": [
-          ".ux"
-        ],
-        "configuration": "./languages/ux-language-configuration.json"
-      }
-    ],
-    "grammars": [
-      {
-        "language": "ux",
-        "scopeName": "source.ux",
-        "path": "./syntaxes/ux.tmLanguage.json"
-      }
-    ]
-  },
-  "scripts": {
-    "compile": "node esbuild.js",
-    "watch": "node esbuild.js --watch",
-    "lint": "eslint src --ext ts",
-    "package": "node esbuild.js --minify && npx vsce package --allow-missing-repository"
-  },
-  "dependencies": {
-    "vscode-languageclient": "^8.1.0",
-    "vscode-languageserver": "^8.1.0",
-    "vscode-languageserver-textdocument": "^1.0.8"
-  },
-  "devDependencies": {
-    "@types/node": "^25.9.3",
-    "@types/vscode": "^1.80.0",
-    "@vscode/vsce": "^3.9.2",
-    "esbuild": "^0.28.1",
-    "eslint": "^8.0.0",
-    "prettier": "^3.0.0",
-    "typescript": "^5.0.0"
-  }
+	"name": "velo",
+	"version": "0.0.1",
+	"private": true,
+	"packageManager": "pnpm@10.14.0",
+	"scripts": {
+		"build": "pnpm -r run build",
+		"watch": "pnpm -r --parallel run watch",
+		"typecheck": "pnpm -r run typecheck",
+		"test": "pnpm build && pnpm --filter velo-vscode test:lsp"
+	},
+	"devDependencies": {
+		"@types/node": "^22.10.0",
+		"concurrently": "^10.0.7",
+		"esbuild": "^0.25.0",
+		"typescript": "^5.7.0"
+	}
 }

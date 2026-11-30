@@ -1,0 +1,21 @@
+{
+	"name": "@velo/language-core",
+	"version": "0.0.1",
+	"private": true,
+	"main": "out/index.js",
+	"types": "out/index.d.ts",
+	"scripts": {
+		"build": "tsc -b",
+		"watch": "tsc -b --watch",
+		"typecheck": "tsc -b"
+	},
+	"dependencies": {
+		"@volar/language-core": "2.4.31",
+		"@volar/source-map": "2.4.31",
+		"vscode-uri": "^3.0.8"
+	},
+	"devDependencies": {
+		"@volar/typescript": "2.4.31",
+		"typescript": "^5.7.0"
+	}
+}

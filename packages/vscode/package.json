@@ -1,0 +1,94 @@
+{
+	"name": "velo-vscode",
+	"displayName": "Velo - 快应用语言支持",
+	"description": "快应用 (.ux) 语言支持，基于 Volar 架构",
+	"version": "0.0.37",
+	"private": true,
+	"publisher": "velo",
+	"engines": {
+		"vscode": "^1.82.0"
+	},
+	"categories": [
+		"Programming Languages"
+	],
+	"main": "./dist/extension.js",
+	"activationEvents": [
+		"onLanguage:quickapp"
+	],
+	"contributes": {
+		"configuration": {
+			"title": "Velo Quick App",
+			"properties": {
+				"velo.diagnostics.script": {
+					"type": "boolean",
+					"default": true,
+					"description": "Enable script diagnostics for .ux files."
+				},
+				"velo.diagnostics.template": {
+					"type": "boolean",
+					"default": true,
+					"description": "Enable template diagnostics for .ux files."
+				},
+				"velo.diagnostics.style": {
+					"type": "boolean",
+					"default": true,
+					"description": "Enable style diagnostics for .ux files."
+				}
+			}
+		},
+		"configurationDefaults": {
+			"[quickapp]": {
+				"editor.quickSuggestions": {
+					"other": true,
+					"comments": false,
+					"strings": true
+				}
+			},
+			"emmet.includeLanguages": {
+				"quickapp": "html"
+			}
+		},
+		"languages": [
+			{
+				"id": "quickapp",
+				"aliases": [
+					"Quick App",
+					"快应用"
+				],
+				"extensions": [
+					".ux"
+				],
+				"configuration": "./language-configuration.json"
+			}
+		],
+		"grammars": [
+			{
+				"language": "quickapp",
+				"scopeName": "source.quickapp",
+				"path": "./syntaxes/quickapp.tmLanguage.json",
+				"embeddedLanguages": {
+					"text.html.basic": "html",
+					"source.css": "css",
+					"source.js": "javascript"
+				}
+			}
+		]
+	},
+	"scripts": {
+		"build": "tsc -b && node scripts/build.mjs",
+		"watch": "concurrently -n tsc,bundle -c blue,green \"tsc -b --watch --preserveWatchOutput\" \"node scripts/build.mjs --watch\"",
+		"typecheck": "tsc -b",
+		"test:lsp": "node scripts/test-lsp.mjs",
+		"build:prod": "tsc -b && node scripts/build.mjs --minify",
+		"package": "pnpm build:prod && vsce package --no-dependencies --allow-missing-repository --out velo-quickapp-0.0.37.vsix"
+	},
+	"dependencies": {
+		"vscode-languageclient": "^9.0.1"
+	},
+	"devDependencies": {
+		"@types/vscode": "^1.82.0",
+		"@velo/language-server": "workspace:*",
+		"@vscode/vsce": "^4.1.1",
+		"esbuild": "^0.25.0"
+	}
+}
