@@ -1,5 +1,6 @@
 src/**
 scripts/**
+samples/**
 out/**
 .vscode/**
 tsconfig.json

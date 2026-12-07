@@ -11,33 +11,25 @@ import { URI } from 'vscode-uri';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { findAttributeValueContext, parseTemplateTags } from './templateText';
-
-/** 资源路径属性：标签 -> 属性名与允许的扩展名 */
-const RESOURCE_RULES: Record<string, { attr: string; extensions: string[] }> = {
-	image: {
-		attr: 'src',
-		extensions: ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.heic', '.bmp'],
-	},
-	lottie: { attr: 'source', extensions: ['.json'] },
-	video: { attr: 'src', extensions: ['.mp4', '.webm', '.m3u8', '.mkv', '.mov', '.ts'] },
-	web: { attr: 'src', extensions: ['.html', '.htm'] },
-	import: { attr: 'src', extensions: ['.ux'] },
-	'share-button': {
-		attr: 'icon',
-		extensions: ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp'],
-	},
-};
+import {
+	isRemoteResource,
+	readResourceDirectory,
+	resolveCompletionTarget,
+	resolveResourcePath,
+	resourceExtensions,
+} from './resourcePaths';
 
 /**
- * 资源路径补全：image.src / lottie.source / video.src / web.src / share-button.icon。
- * 相对当前 `.ux` 所在目录列举文件；并对 image.src 提供图片预览 hover。
+ * 资源路径补全：image.src / lottie.source / video.src / web.src / share-button.icon 等。
+ * 以 `/` 开头相对项目 `src` 目录，其它相对当前 `.ux` 所在目录；并对 image.src 提供图片预览 hover。
  */
 export function createResourcePathPlugin(): LanguageServicePlugin {
 	return {
 		name: 'velo-quickapp-resource-path',
 		capabilities: {
-			completionProvider: {},
+			completionProvider: { triggerCharacters: ['/'] },
 			hoverProvider: true,
+			definitionProvider: true,
 			diagnosticProvider: {
 				interFileDependencies: false,
 				workspaceDiagnostics: false,
@@ -63,49 +55,45 @@ export function createResourcePathPlugin(): LanguageServicePlugin {
 					if (!attr?.tagName) {
 						return undefined;
 					}
-					const rule = RESOURCE_RULES[attr.tagName];
-					if (!rule || rule.attr !== attr.attrName) {
+					const extensions = resourceExtensions(attr.tagName, attr.attrName);
+					if (!extensions) {
 						return undefined;
 					}
 
 					const typed = text.slice(attr.valueStart, offset);
 					// 表达式绑定、远程地址交给其它能力处理
-					if (typed.includes('{{') || /^(https?:)?\/\//i.test(typed)) {
+					if (typed.includes('{{') || isRemoteResource(typed)) {
 						return undefined;
 					}
 
-					const rootUri = resolveRootUri(document.uri);
-					const baseDir = path.dirname(rootUri.fsPath);
-					const slash = typed.lastIndexOf('/');
-					const dirPart = slash >= 0 ? typed.slice(0, slash) : '';
-					const prefix = slash >= 0 ? typed.slice(slash + 1) : typed;
-					const targetDir = dirPart ? path.join(baseDir, dirPart.replace(/^\/+/, '')) : baseDir;
-					const wordStart = offset - prefix.length;
-
-					const entries = safeReadDir(targetDir);
+					const rootPath = resolveRootUri(document.uri).fsPath;
+					const target = resolveCompletionTarget(rootPath, typed);
+					const entries = readResourceDirectory(target.dir);
 					if (!entries) {
 						return undefined;
 					}
 
+					const wordStart = offset - target.prefix.length;
+					const range = {
+						start: document.positionAt(wordStart),
+						end: document.positionAt(offset),
+					};
 					const items: CompletionItem[] = [];
 					for (const entry of entries) {
-						if (!entry.name.toLowerCase().startsWith(prefix.toLowerCase())) {
+						if (!entry.name.toLowerCase().startsWith(target.prefix.toLowerCase())) {
 							continue;
 						}
-						const range = {
-							start: document.positionAt(wordStart),
-							end: document.positionAt(offset),
-						};
-						if (entry.isDirectory()) {
+						if (entry.directory) {
+							// 目录不补结尾 `/`，由用户继续输入 `/` 时再次触发补全
 							items.push({
 								label: entry.name + '/',
 								kind: CompletionItemKind.Folder,
 								filterText: entry.name,
 								sortText: '0_' + entry.name,
-								textEdit: { range, newText: entry.name + '/' },
+								textEdit: { range, newText: entry.name },
 								insertTextFormat: InsertTextFormat.PlainText,
 							});
-						} else if (rule.extensions.includes(path.extname(entry.name).toLowerCase())) {
+						} else if (extensions.includes(path.extname(entry.name).toLowerCase())) {
 							items.push({
 								label: entry.name,
 								kind: CompletionItemKind.File,
@@ -129,32 +117,57 @@ export function createResourcePathPlugin(): LanguageServicePlugin {
 					const text = document.getText();
 					const offset = document.offsetAt(position);
 					const attr = findAttributeValueContext(text, offset);
-					if (!attr || attr.tagName !== 'image' || attr.attrName !== 'src') {
+					if (!attr?.tagName || !resourceExtensions(attr.tagName, attr.attrName)) {
 						return undefined;
 					}
-					const src = text.slice(attr.valueStart, attr.valueEnd).trim();
-					if (!src || src.includes('{{') || /^(https?:)?\/\//i.test(src)) {
+					const src = text.slice(attr.valueStart, attr.valueEnd ?? attr.valueStart).trim();
+					if (!src || src.includes('{{') || isRemoteResource(src)) {
 						return undefined;
 					}
-
-					const rootUri = resolveRootUri(document.uri);
-					const abs = path.resolve(path.dirname(rootUri.fsPath), src.replace(/^\/+/, ''));
-					let stat: fs.Stats;
-					try {
-						stat = fs.statSync(abs);
-					} catch {
+					const abs = resolveResourcePath(resolveRootUri(document.uri).fsPath, src);
+					const fileUri = resolveExistingFile(abs);
+					if (!fileUri) {
 						return undefined;
 					}
-					if (!stat.isFile()) {
-						return undefined;
+					if (attr.tagName.toLowerCase() === 'image' && attr.attrName.toLowerCase() === 'src') {
+						return {
+							contents: {
+								kind: MarkupKind.Markdown,
+								value: `![图片预览](${fileUri})\n\n\`${src}\``,
+							},
+						};
 					}
-					const fileUri = URI.file(abs).toString();
 					return {
 						contents: {
 							kind: MarkupKind.Markdown,
-							value: `![图片预览](${fileUri})\n\n\`${src}\``,
+							value: `**${attr.tagName}.${attr.attrName}**\n\n\`${src}\``,
 						},
 					};
+				},
+
+				provideDefinition(document, position) {
+					if (document.languageId !== 'html') {
+						return undefined;
+					}
+					const text = document.getText();
+					const offset = document.offsetAt(position);
+					const attr = findAttributeValueContext(text, offset);
+					if (!attr?.tagName || !resourceExtensions(attr.tagName, attr.attrName)) {
+						return undefined;
+					}
+					const src = text.slice(attr.valueStart, attr.valueEnd ?? attr.valueStart).trim();
+					if (!src || src.includes('{{') || isRemoteResource(src)) {
+						return undefined;
+					}
+					const fileUri = resolveExistingFile(resolveResourcePath(resolveRootUri(document.uri).fsPath, src));
+					if (!fileUri) {
+						return undefined;
+					}
+					return [{
+						targetUri: fileUri,
+						targetRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+						targetSelectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+					}];
 				},
 
 				provideDiagnostics(document) {
@@ -162,27 +175,26 @@ export function createResourcePathPlugin(): LanguageServicePlugin {
 						return undefined;
 					}
 					const text = document.getText();
-					const baseDir = path.dirname(resolveRootUri(document.uri).fsPath);
+					const rootPath = resolveRootUri(document.uri).fsPath;
 					const diagnostics: Diagnostic[] = [];
 					for (const tag of parseTemplateTags(text)) {
 						if (tag.closing) {
 							continue;
 						}
-						const rule = RESOURCE_RULES[tag.name.toLowerCase()];
+						const tagName = tag.name.toLowerCase();
 						// import 由自定义组件处理，这里不重复提示
-						if (!rule || rule.attr === 'src' && tag.name.toLowerCase() === 'import') {
+						if (tagName === 'import') {
 							continue;
 						}
 						for (const attr of tag.attributes) {
-							if (attr.name.toLowerCase() !== rule.attr || attr.valueStart === undefined) {
+							if (!resourceExtensions(tagName, attr.name) || attr.valueStart === undefined) {
 								continue;
 							}
 							const src = text.slice(attr.valueStart, attr.valueEnd ?? attr.valueStart).trim();
-							if (!src || src.includes('{{') || /^(https?:)?\/\//i.test(src)) {
+							if (!src || src.includes('{{') || isRemoteResource(src)) {
 								continue;
 							}
-							const abs = path.resolve(baseDir, src.replace(/^\/+/, ''));
-							if (fs.existsSync(abs)) {
+							if (fs.existsSync(resolveResourcePath(rootPath, src))) {
 								continue;
 							}
 							diagnostics.push({
@@ -203,9 +215,10 @@ export function createResourcePathPlugin(): LanguageServicePlugin {
 	};
 }
 
-function safeReadDir(dir: string): fs.Dirent[] | undefined {
+/** 目标为已存在的文件时返回文件 URI，否则返回 undefined */
+function resolveExistingFile(abs: string): string | undefined {
 	try {
-		return fs.readdirSync(dir, { withFileTypes: true });
+		return fs.statSync(abs).isFile() ? URI.file(abs).toString() : undefined;
 	} catch {
 		return undefined;
 	}

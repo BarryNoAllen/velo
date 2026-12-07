@@ -2,7 +2,7 @@
 	"name": "velo-vscode",
 	"displayName": "Velo - 快应用语言支持",
 	"description": "快应用 (.ux) 语言支持，基于 Volar 架构",
-	"version": "0.0.37",
+	"version": "0.0.86",
 	"private": true,
 	"publisher": "velo",
 	"engines": {
@@ -13,7 +13,14 @@
 	],
 	"main": "./dist/extension.js",
 	"activationEvents": [
-		"onLanguage:quickapp"
+		"onLanguage:quickapp",
+		"onCommand:velo.createProject",
+		"onCommand:velo.createPage",
+		"onCommand:velo.createCard",
+		"onCommand:velo.createComponent",
+		"onCommand:velo.fixManifestRouter",
+		"onCommand:velo.manageFeatures",
+		"onCommand:velo.reloadCustomData"
 	],
 	"contributes": {
 		"configuration": {
@@ -33,16 +40,32 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Enable style diagnostics for .ux files."
+				},
+				"velo.manifest.draftSuffix": {
+					"type": "string",
+					"default": "_",
+					"markdownDescription": "「修复 manifest 路由配置」的草稿目录后缀。`src/pages` / `src/cards` 下目录名以此后缀结尾时，该目录及其子目录不写入路由；已声明的页面改成该后缀后会被移除。留空则关闭草稿识别。"
+				},
+				"velo.customData": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"markdownDescription": "厂商私有扩展数据文件的 glob（相对工作区或绝对路径）。工作区 `.velo/` 目录下的 `*.json` / `*.velo` / `*.js` / `*.cjs` / `*.mjs` / `*.ts` 以及任意 `*.velo.json` 会被自动加载。格式见 [velo.data.schema.json](./schemas/velo.data.schema.json)。"
 				}
 			}
 		},
 		"configurationDefaults": {
 			"[quickapp]": {
+				"editor.defaultFormatter": "velo.velo-vscode",
 				"editor.quickSuggestions": {
 					"other": true,
 					"comments": false,
 					"strings": true
-				}
+				},
+				"editor.wordBasedSuggestions": "off",
+				"editor.suggest.showWords": false
 			},
 			"emmet.includeLanguages": {
 				"quickapp": "html"
@@ -69,18 +92,132 @@
 				"embeddedLanguages": {
 					"text.html.basic": "html",
 					"source.css": "css",
-					"source.js": "javascript"
+					"source.css.scss": "scss",
+					"source.css.less": "less",
+					"source.sass": "sass",
+					"source.js": "javascript",
+					"source.ts": "typescript"
 				}
+			},
+			{
+				"scopeName": "quickapp.injection",
+				"path": "./syntaxes/quickapp.injection.json",
+				"injectionSelector": "L:source.quickapp"
 			}
-		]
+		],
+		"jsonValidation": [
+			{
+				"fileMatch": "*.velo.json",
+				"url": "./schemas/velo.data.schema.json"
+			}
+		],
+		"commands": [
+			{
+				"command": "velo.createProject",
+				"title": "创建快应用工程",
+				"category": "Velo"
+			},
+			{
+				"command": "velo.createPage",
+				"title": "创建页面",
+				"category": "Velo"
+			},
+			{
+				"command": "velo.createCard",
+				"title": "创建卡片",
+				"category": "Velo"
+			},
+			{
+				"command": "velo.createComponent",
+				"title": "创建组件",
+				"category": "Velo"
+			},
+			{
+				"command": "velo.fixManifestRouter",
+				"title": "修复 manifest 路由配置",
+				"category": "Velo"
+			},
+			{
+				"command": "velo.manageFeatures",
+				"title": "接口管理",
+				"category": "Velo"
+			},
+			{
+				"command": "velo.reloadCustomData",
+				"title": "重新加载自定义数据",
+				"category": "Velo"
+			}
+		],
+		"submenus": [
+			{
+				"id": "velo.create",
+				"label": "Velo 快应用"
+			}
+		],
+		"menus": {
+			"explorer/context": [
+				{
+					"submenu": "velo.create",
+					"group": "navigation@9"
+				}
+			],
+			"velo.create": [
+				{
+					"command": "velo.createProject",
+					"group": "1_project@1"
+				},
+				{
+					"command": "velo.createPage",
+					"group": "2_page@1"
+				},
+				{
+					"command": "velo.createCard",
+					"group": "3_card@1"
+				},
+				{
+					"command": "velo.createComponent",
+					"group": "4_component@1"
+				},
+				{
+					"command": "velo.fixManifestRouter",
+					"group": "5_manifest@1"
+				},
+				{
+					"command": "velo.manageFeatures",
+					"group": "6_features@1"
+				}
+			],
+			"commandPalette": [
+				{
+					"command": "velo.createProject"
+				},
+				{
+					"command": "velo.createPage"
+				},
+				{
+					"command": "velo.createCard"
+				},
+				{
+					"command": "velo.createComponent"
+				},
+				{
+					"command": "velo.fixManifestRouter"
+				},
+				{
+					"command": "velo.manageFeatures"
+				}
+			]
+		}
 	},
 	"scripts": {
 		"build": "tsc -b && node scripts/build.mjs",
 		"watch": "concurrently -n tsc,bundle -c blue,green \"tsc -b --watch --preserveWatchOutput\" \"node scripts/build.mjs --watch\"",
 		"typecheck": "tsc -b",
 		"test:lsp": "node scripts/test-lsp.mjs",
+		"test:route": "node scripts/test-route-sync.mjs",
+		"test:features": "node scripts/test-features.mjs",
 		"build:prod": "tsc -b && node scripts/build.mjs --minify",
-		"package": "pnpm build:prod && vsce package --no-dependencies --allow-missing-repository --out velo-quickapp-0.0.37.vsix"
+		"package": "pnpm build:prod && node scripts/package.mjs"
 	},
 	"dependencies": {
 		"vscode-languageclient": "^9.0.1"

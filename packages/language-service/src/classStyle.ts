@@ -9,7 +9,7 @@ import {
 import { URI } from 'vscode-uri';
 import { parseUxBlocks } from '@velo/language-core';
 import { findAttributeValueContext, offsetToPosition, parseTemplateTags } from './templateText';
-import { parseCssRules, parseSelectorList, stripCssComments } from './cssText';
+import { isStyleLanguage, parseCssRules, parseSelectorList, stripCssComments } from './cssText';
 import { isDiagnosticEnabled } from './config';
 
 /** 结构化标签不参与 class 校验 */
@@ -33,7 +33,7 @@ export function createClassStylePlugin(): LanguageServicePlugin {
 	return {
 		name: 'velo-quickapp-class-style',
 		capabilities: {
-			completionProvider: { triggerCharacters: ['.', '#'] },
+			completionProvider: { triggerCharacters: ['.', '#', '"', "'"] },
 			hoverProvider: true,
 			definitionProvider: true,
 			diagnosticProvider: {
@@ -65,23 +65,25 @@ export function createClassStylePlugin(): LanguageServicePlugin {
 						return undefined;
 					}
 					if (document.languageId === 'html') {
-						const context = classAttributeAt(text, offset);
+						const context = styleAttributeAt(text, offset);
 						if (!context || isImportedClass(text, context.valueStart, importNames(rootText))) {
 							return undefined;
 						}
-						const style = collectStyleClasses(rootText);
+						const style = collectStyleSelectors(rootText);
 						if (!style.hasStyle) {
 							return undefined;
 						}
+						const isId = context.attrName === 'id';
+						const names = isId ? style.ids : style.classes;
 						const prefix = /[^\s]*$/.exec(text.slice(context.valueStart, offset))?.[0] ?? '';
 						const prefixStart = offset - prefix.length;
-						const items: CompletionItem[] = [...style.names]
+						const items: CompletionItem[] = [...names]
 							.filter(name => !prefix || name.startsWith(prefix))
 							.sort()
 							.map(name => ({
 								label: name,
 								kind: CompletionItemKind.Value,
-								detail: 'class · <style>',
+								detail: isId ? 'id · <style>' : 'class · <style>',
 								filterText: name,
 								sortText: (prefix ? '0_' : '1_') + name,
 								textEdit: {
@@ -95,7 +97,7 @@ export function createClassStylePlugin(): LanguageServicePlugin {
 							}));
 						return items.length ? { isIncomplete: true, items } : undefined;
 					}
-					if (document.languageId === 'css') {
+					if (isStyleLanguage(document.languageId)) {
 						const items = selectorCompletionItems(text, offset, rootText, p => document.positionAt(p));
 						return items.length ? { isIncomplete: true, items } : undefined;
 					}
@@ -112,27 +114,40 @@ export function createClassStylePlugin(): LanguageServicePlugin {
 					if (!context) {
 						return undefined;
 					}
-					const token = classTokenAt(text, context.valueStart, context.valueEnd, offset);
 					const rootText = readRootText(document.uri);
-					if (!token || !rootText || isImportedClass(text, context.valueStart, importNames(rootText))) {
+					if (!rootText || isImportedClass(text, context.valueStart, importNames(rootText))) {
 						return undefined;
 					}
-					const rules = collectStyleRules(rootText).rules.filter(rule =>
-						rule.classes.some(item => item.name === token.name)
-					);
-					if (!rules.length) {
+					// 光标位于具体类名上时只展示该类；否则展示该 class 属性下所有静态类的样式
+					const token = classTokenAt(text, context.valueStart, context.valueEnd, offset);
+					const tokens = token ? [token] : classTokensIn(text, context.valueStart, context.valueEnd);
+					if (!tokens.length) {
 						return undefined;
 					}
+					const rules = collectStyleRules(rootText).rules;
+					const blocks: string[] = [];
+					const seen = new Set<number>();
+					for (const item of tokens) {
+						for (const rule of rules) {
+							if (seen.has(rule.start) || !rule.classes.some(cls => cls.name === item.name)) {
+								continue;
+							}
+							seen.add(rule.start);
+							blocks.push(rule.ruleText);
+						}
+					}
+					if (!blocks.length) {
+						return undefined;
+					}
+					// 规则原文已经包含选择器，不再额外展示 class 名称
 					return {
 						contents: {
 							kind: MarkupKind.Markdown,
-							value: `**\`${token.name}\`**\n\n\`\`\`css\n${rules
-								.map(rule => rule.ruleText)
-								.join('\n\n')}\n\`\`\``,
+							value: `\`\`\`css\n${blocks.join('\n\n')}\n\`\`\``,
 						},
 						range: {
-							start: document.positionAt(token.start),
-							end: document.positionAt(token.end),
+							start: document.positionAt(token ? token.start : context.valueStart),
+							end: document.positionAt(token ? token.end : context.valueEnd),
 						},
 					};
 				},
@@ -144,7 +159,7 @@ export function createClassStylePlugin(): LanguageServicePlugin {
 					if (!rootText) {
 						return undefined;
 					}
-					if (document.languageId === 'css') {
+					if (isStyleLanguage(document.languageId)) {
 						return selectorDefinition(
 							document,
 							text,
@@ -193,7 +208,7 @@ export function createClassStylePlugin(): LanguageServicePlugin {
 						}
 						return checkTemplateClasses(document, document.getText(), readRootText(document.uri));
 					}
-					if (document.languageId === 'css') {
+					if (isStyleLanguage(document.languageId)) {
 						if (!isDiagnosticEnabled('style')) {
 							return undefined;
 						}
@@ -215,7 +230,7 @@ function checkTemplateClasses(
 	if (!rootText) {
 		return undefined;
 	}
-	const style = collectStyleClasses(rootText);
+	const style = collectStyleSelectors(rootText);
 	if (!style.hasStyle) {
 		return undefined;
 	}
@@ -223,7 +238,7 @@ function checkTemplateClasses(
 	const { classes } = templateClassRefs(text, imported, 0);
 	const diagnostics: Diagnostic[] = [];
 	for (const ref of classes) {
-		if (ref.imported || style.names.has(ref.name)) {
+		if (ref.imported || style.classes.has(ref.name)) {
 			continue;
 		}
 		diagnostics.push({
@@ -277,9 +292,10 @@ function checkStyleSelectors(
 	return diagnostics.length ? diagnostics : undefined;
 }
 
-/** 收集 `<style>` 区块中的类选择器 */
-function collectStyleClasses(rootText: string): { hasStyle: boolean; names: Set<string> } {
-	const names = new Set<string>();
+/** 收集 `<style>` 区块中的 class / id 选择器 */
+function collectStyleSelectors(rootText: string): { hasStyle: boolean; classes: Set<string>; ids: Set<string> } {
+	const classes = new Set<string>();
+	const ids = new Set<string>();
 	let hasStyle = false;
 	for (const block of parseUxBlocks(rootText)) {
 		if (block.tag !== 'style') {
@@ -287,15 +303,18 @@ function collectStyleClasses(rootText: string): { hasStyle: boolean; names: Set<
 		}
 		hasStyle = true;
 		const content = rootText.slice(block.contentStart, block.contentEnd);
-		for (const ref of parseClassSelectors(content, block.contentStart)) {
-			names.add(ref.name);
+		for (const ref of parseClassSelectors(content)) {
+			classes.add(ref.name);
+		}
+		for (const ref of parseClassSelectors(content, 0, '#')) {
+			ids.add(ref.name);
 		}
 	}
-	return { hasStyle, names };
+	return { hasStyle, classes, ids };
 }
 
-/** 解析 CSS 文本中的类选择器，返回类名与绝对偏移 */
-function parseClassSelectors(text: string, baseOffset = 0): ClassRef[] {
+/** 解析 CSS 文本中的类/ID 选择器，返回名称与绝对偏移 */
+function parseClassSelectors(text: string, baseOffset = 0, marker: '.' | '#' = '.'): ClassRef[] {
 	// 用等长空白替换注释，保证偏移不变
 	const cleaned = text.replace(/\/\*[\s\S]*?\*\//g, match => ' '.repeat(match.length));
 	const refs: ClassRef[] = [];
@@ -307,7 +326,7 @@ function parseClassSelectors(text: string, baseOffset = 0): ClassRef[] {
 		}
 		if (char === '{') {
 			const selector = cleaned.slice(segmentStart, i);
-			const pattern = /\.([A-Za-z_][\w-]*)/g;
+			const pattern = new RegExp(`\\${marker}([A-Za-z_][\\w-]*)`, 'g');
 			let match: RegExpExecArray | null;
 			while ((match = pattern.exec(selector))) {
 				const start = baseOffset + segmentStart + match.index + 1;
@@ -381,10 +400,13 @@ interface ClassValueContext {
 	valueEnd: number;
 }
 
-/** 定位光标所在的静态 class 属性值 */
-function classAttributeAt(text: string, offset: number): ClassValueContext | undefined {
+/** 定位光标所在的静态 class / id 属性值 */
+function styleAttributeAt(text: string, offset: number): { attrName: 'class' | 'id'; valueStart: number; valueEnd: number } | undefined {
 	const attribute = findAttributeValueContext(text, offset);
-	if (!attribute || attribute.attrName !== 'class' || attribute.valueStart === undefined) {
+	if (!attribute || attribute.valueStart === undefined) {
+		return undefined;
+	}
+	if (attribute.attrName !== 'class' && attribute.attrName !== 'id') {
 		return undefined;
 	}
 	const valueEnd = attribute.valueEnd ?? attribute.valueStart;
@@ -392,7 +414,48 @@ function classAttributeAt(text: string, offset: number): ClassValueContext | und
 	if (raw.includes('{{') || raw.includes('}}')) {
 		return undefined;
 	}
-	return { valueStart: attribute.valueStart, valueEnd };
+	return { attrName: attribute.attrName, valueStart: attribute.valueStart, valueEnd };
+}
+
+/** 定位光标所在的静态 class 属性值（光标落在 `class` 属性名上时取其值范围） */
+function classAttributeAt(text: string, offset: number): ClassValueContext | undefined {
+	const context = styleAttributeAt(text, offset);
+	if (context?.attrName === 'class') {
+		return { valueStart: context.valueStart, valueEnd: context.valueEnd };
+	}
+	return classAttributeNameAt(text, offset);
+}
+
+/** 光标位于 `class` 属性名上时，返回该属性值的范围 */
+function classAttributeNameAt(text: string, offset: number): ClassValueContext | undefined {
+	const tagStart = text.lastIndexOf('<', offset);
+	if (tagStart < 0 || text[tagStart + 1] === '/') {
+		return undefined;
+	}
+	const tagEnd = text.indexOf('>', tagStart);
+	if (tagEnd !== -1 && tagEnd < offset) {
+		return undefined;
+	}
+	const limit = tagEnd < 0 ? text.length : tagEnd;
+	const tagText = text.slice(tagStart, limit);
+	const pattern = /\bclass\s*=\s*(["'])/gi;
+	let match: RegExpExecArray | null;
+	while ((match = pattern.exec(tagText))) {
+		const nameStart = tagStart + match.index;
+		if (offset < nameStart || offset > nameStart + 'class'.length) {
+			continue;
+		}
+		const quote = match[1];
+		const valueStart = tagStart + match.index + match[0].length;
+		const valueEnd = text.indexOf(quote, valueStart);
+		const rawEnd = valueEnd < 0 ? text.length : valueEnd;
+		const raw = text.slice(valueStart, rawEnd);
+		if (raw.includes('{{') || raw.includes('}}')) {
+			return undefined;
+		}
+		return { valueStart, valueEnd: rawEnd };
+	}
+	return undefined;
 }
 
 /** 取 class 值中光标所在的类名 token */
@@ -420,6 +483,17 @@ function classTokenAt(
 		start = end;
 	}
 	return undefined;
+}
+
+/** 取 class 值中所有静态类名 token */
+function classTokensIn(text: string, valueStart: number, valueEnd: number): StyleClassRef[] {
+	const refs: StyleClassRef[] = [];
+	const raw = text.slice(valueStart, valueEnd);
+	for (const match of raw.matchAll(/\S+/g)) {
+		const start = valueStart + match.index;
+		refs.push({ name: match[0], start, end: start + match[0].length });
+	}
+	return refs;
 }
 
 /** 当前 class 属性是否位于导入的自定义组件上 */
@@ -585,7 +659,7 @@ function selectorTokenAt(css: string, offset: number): SelectorNameRef | undefin
 	return undefined;
 }
 
-/** `<style>` 选择器补全：输入 `.` / `#` 时列出模板已用的 class / id */
+/** `<style>` 选择器补全：输入 `.` / `#` 时列出模板已用的 class / id（嵌套时优先列出子节点） */
 function selectorCompletionItems(
 	css: string,
 	offset: number,
@@ -595,11 +669,11 @@ function selectorCompletionItems(
 	if (!isUxStyleText(rootText, css)) {
 		return [];
 	}
-	const context = selectorPrefixAt(css, offset);
+	const context = selectorScopeAt(css, offset);
 	if (!context) {
 		return [];
 	}
-	const used = templateNames(rootText);
+	const used = templateNamesInScope(rootText, context.ancestors) ?? templateNames(rootText);
 	const defined = definedSelectorKeys(css);
 	const items: CompletionItem[] = [];
 	const add = (name: string, marker: '.' | '#', kind: CompletionItemKind, sortPrefix: string) => {
@@ -634,14 +708,20 @@ function selectorCompletionItems(
 	return items;
 }
 
-/** 判断光标是否位于顶层选择器位置，并取 `./#` 后的前缀 */
-function selectorPrefixAt(css: string, offset: number): { prefix: string } | undefined {
-	const commentOpen = css.lastIndexOf('/*', offset);
-	if (commentOpen > css.lastIndexOf('*/', offset)) {
+interface SelectorScope {
+	/** `./#` 后的前缀 */
+	prefix: string;
+	/** 由外到内的规则选择器链（已解析 `&`，忽略 @ 规则） */
+	ancestors: string[];
+}
+
+/** 判断光标是否位于选择器位置，返回 `.`/`#` 前缀与所在的嵌套选择器链 */
+function selectorScopeAt(css: string, offset: number): SelectorScope | undefined {
+	if (insideCssComment(css, offset)) {
 		return undefined;
 	}
 	const cleaned = stripCssComments(css);
-	let depth = 0;
+	const stack: { selector: string; start: number }[] = [];
 	let segmentStart = 0;
 	for (let i = 0; i < offset; i++) {
 		const char = cleaned[i];
@@ -654,19 +734,31 @@ function selectorPrefixAt(css: string, offset: number): { prefix: string } | und
 			continue;
 		}
 		if (char === '{') {
-			depth++;
-		} else if (char === '}') {
-			depth = Math.max(0, depth - 1);
+			const raw = cleaned.slice(segmentStart, i).trim();
+			const parent = stack[stack.length - 1]?.selector ?? '';
+			stack.push({ selector: parent && raw.includes('&') ? raw.replace(/&/g, parent) : raw, start: i + 1 });
 			segmentStart = i + 1;
-		} else if (char === ';' && depth === 0) {
+		} else if (char === '}') {
+			stack.pop();
+			segmentStart = i + 1;
+		} else if (char === ';') {
 			segmentStart = i + 1;
 		}
 	}
-	if (depth > 0) {
+	const current = cleaned.slice(segmentStart, offset);
+	// 去掉伪类后仍含冒号说明当前位于属性声明中，不提供选择器补全
+	if (current.replace(/:{1,2}[\w-]+(\([^)]*\))?/g, '').includes(':')) {
 		return undefined;
 	}
-	const match = /[.#]([-\w]*)$/.exec(cleaned.slice(segmentStart, offset));
-	return match ? { prefix: match[1] } : undefined;
+	const match = /[.#]([-\w]*)$/.exec(current);
+	if (!match) {
+		return undefined;
+	}
+	return {
+		prefix: match[1],
+		// @media / @supports 等条件规则无法映射到模板节点，忽略
+		ancestors: stack.map(item => item.selector).filter(selector => selector && !selector.startsWith('@')),
+	};
 }
 
 function skipCssString(text: string, start: number): number {
@@ -679,6 +771,16 @@ function skipCssString(text: string, start: number): number {
 		}
 	}
 	return text.length;
+}
+
+/** 偏移是否严格位于注释内部（恰好在 `/*` 起始处不算） */
+function insideCssComment(text: string, offset: number): boolean {
+	const open = text.lastIndexOf('/*', offset);
+	if (open < 0 || open >= offset) {
+		return false;
+	}
+	const close = text.indexOf('*/', open + 2);
+	return close < 0 || close >= offset;
 }
 
 interface TemplateNameRef {
@@ -745,6 +847,140 @@ function templateNames(rootText: string): { classes: Set<string>; ids: Set<strin
 			ids.add(ref.name);
 		}
 	}
+	return { classes, ids };
+}
+
+interface TemplateNode {
+	name: string;
+	classes: Set<string>;
+	id?: string;
+	children: TemplateNode[];
+}
+
+/** 树结构里忽略的标签（自身不是可样式化节点，或不属于模板结构） */
+const TREE_IGNORED_TAGS = new Set(['import', 'script', 'style', 'template']);
+
+/** 按标签配对关系构建模板元素树 */
+function buildTemplateTree(content: string): TemplateNode[] {
+	const roots: TemplateNode[] = [];
+	const stack: TemplateNode[] = [];
+	for (const tag of parseTemplateTags(content)) {
+		const name = tag.name.toLowerCase();
+		if (TREE_IGNORED_TAGS.has(name)) {
+			continue;
+		}
+		if (tag.closing) {
+			for (let i = stack.length - 1; i >= 0; i--) {
+				if (stack[i].name === name) {
+					stack.length = i;
+					break;
+				}
+			}
+			continue;
+		}
+		const classes = new Set<string>();
+		const classAttribute = tag.attributes.find(attribute => attribute.name.toLowerCase() === 'class');
+		if (classAttribute?.valueStart !== undefined) {
+			const raw = content.slice(classAttribute.valueStart, classAttribute.valueEnd ?? classAttribute.valueStart);
+			if (!raw.includes('{{') && !raw.includes('}}')) {
+				for (const match of raw.matchAll(/\S+/g)) {
+					classes.add(match[0]);
+				}
+			}
+		}
+		const idAttribute = tag.attributes.find(attribute => attribute.name.toLowerCase() === 'id');
+		let id: string | undefined;
+		if (idAttribute?.valueStart !== undefined) {
+			const raw = content.slice(idAttribute.valueStart, idAttribute.valueEnd ?? idAttribute.valueStart).trim();
+			if (raw && !/[\s{}]/.test(raw)) {
+				id = raw;
+			}
+		}
+		const node: TemplateNode = { name, classes, id, children: [] };
+		const parent = stack[stack.length - 1];
+		if (parent) {
+			parent.children.push(node);
+		} else {
+			roots.push(node);
+		}
+		if (content[tag.end - 1] !== '/') {
+			stack.push(node);
+		}
+	}
+	return roots;
+}
+
+/** 在节点集合及其后代中查找匹配某个选择器末端复合部分（标签/class/id）的节点 */
+function matchElements(nodes: TemplateNode[], selector: string): TemplateNode[] {
+	const compound = selector
+		.replace(/:{1,2}[\w-]+(\([^)]*\))?/g, '')
+		.split(/[\s>+~]+/)
+		.filter(Boolean)
+		.pop();
+	if (!compound) {
+		return nodes;
+	}
+	const tag = /^([a-zA-Z][\w-]*)/.exec(compound)?.[1]?.toLowerCase();
+	const classes = [...compound.matchAll(/\.([_a-zA-Z][\w-]*)/g)].map(match => match[1]);
+	const id = /#([_a-zA-Z][\w-]*)/.exec(compound)?.[1];
+	if (!tag && !classes.length && !id) {
+		// `&` 等无法定位的选择器：保持当前候选集合
+		return nodes;
+	}
+	const result: TemplateNode[] = [];
+	const visit = (list: TemplateNode[]) => {
+		for (const node of list) {
+			if (
+				(!tag || node.name === tag) &&
+				classes.every(name => node.classes.has(name)) &&
+				(!id || node.id === id)
+			) {
+				result.push(node);
+			}
+			visit(node.children);
+		}
+	};
+	visit(nodes);
+	return result;
+}
+
+/** 收集节点及其后代的 class / id */
+function collectTemplateNames(nodes: TemplateNode[], classes: Set<string>, ids: Set<string>) {
+	for (const node of nodes) {
+		for (const name of node.classes) {
+			classes.add(name);
+		}
+		if (node.id) {
+			ids.add(node.id);
+		}
+		collectTemplateNames(node.children, classes, ids);
+	}
+}
+
+/** 按嵌套选择器定位模板子节点，返回其内部可用的 class / id；无法定位时返回 undefined */
+function templateNamesInScope(
+	rootText: string,
+	ancestors: string[]
+): { classes: Set<string>; ids: Set<string> } | undefined {
+	if (!ancestors.length) {
+		return undefined;
+	}
+	const template = parseUxBlocks(rootText).find(block => block.tag === 'template');
+	if (!template) {
+		return undefined;
+	}
+	const content = rootText.slice(template.contentStart, template.contentEnd);
+	let candidates = buildTemplateTree(content);
+	for (const selector of ancestors) {
+		const matched = matchElements(candidates, selector);
+		if (!matched.length) {
+			return undefined;
+		}
+		candidates = matched;
+	}
+	const classes = new Set<string>();
+	const ids = new Set<string>();
+	collectTemplateNames(candidates, classes, ids);
 	return { classes, ids };
 }
 

@@ -1,0 +1,67 @@
+{
+	"$schema": "../schemas/velo.data.schema.json",
+	"version": 1,
+	"common": {
+		"styles": [
+			{
+				"name": "glow",
+				"type": "string",
+				"description": "厂商私有发光效果，如 `0 0 8px rgba(0, 0, 0, 0.3)`。"
+			}
+		],
+		"lifecycles": [
+			{
+				"name": "onVendorReady",
+				"signature": "onVendorReady(query?: object)",
+				"target": "page",
+				"description": "厂商容器初始化完成时触发。"
+			}
+		],
+		"apis": [
+			{
+				"name": "$vendor",
+				"kind": "property",
+				"signature": "$vendor: object",
+				"description": "厂商扩展能力对象。"
+			}
+		]
+	},
+	"components": [
+		{
+			"name": "vendor-chip",
+			"description": "厂商私有标签组件。",
+			"extends": "div",
+			"attributes": [
+				{
+					"name": "level",
+					"type": "enum",
+					"values": ["low", "high"],
+					"default": "low",
+					"description": "标签等级。"
+				}
+			],
+			"events": [
+				{
+					"name": "change",
+					"params": "MouseEvent",
+					"description": "标签状态变化时触发。"
+				}
+			],
+			"styles": [
+				{
+					"name": "glow",
+					"type": "string",
+					"description": "发光效果。"
+				}
+			],
+			"methods": [
+				{
+					"name": "refresh",
+					"params": [],
+					"returns": "void",
+					"description": "刷新标签内容。"
+				}
+			]
+		}
+	]
+}

@@ -1,5 +1,15 @@
 /** CSS 文本解析工具：保留原始偏移，跳过注释与字符串 */
 
+import { findMatchingBrace, skipString } from './scan';
+
+/** 按 `<style lang>` 识别的样式语言（含预处理器） */
+const STYLE_LANGUAGE_IDS = new Set(['css', 'less', 'scss', 'sass', 'stylus', 'styl']);
+
+/** 是否为 `.ux` 的样式区块语言 */
+export function isStyleLanguage(languageId: string): boolean {
+	return STYLE_LANGUAGE_IDS.has(languageId);
+}
+
 export interface CssRule {
 	/** 选择器文本（已去掉首尾空白） */
 	selector: string;
@@ -82,41 +92,66 @@ export function parseCssDeclarations(text: string, rule: CssRule): CssDeclaratio
 	if (rule.nested) {
 		return [];
 	}
+	return parseCssBlockDeclarations(text, rule.bodyStart, rule.bodyEnd);
+}
+
+/** 解析区块内直属的声明，嵌套规则体整体跳过 */
+export function parseCssBlockDeclarations(text: string, start: number, end: number): CssDeclaration[] {
 	const cleaned = stripCssComments(text);
 	const declarations: CssDeclaration[] = [];
-	let segmentStart = rule.bodyStart;
-	for (let i = rule.bodyStart; i <= rule.bodyEnd; i++) {
-		if (i < rule.bodyEnd && (cleaned[i] === '"' || cleaned[i] === "'")) {
-			i = skipString(cleaned, i) - 1;
-			continue;
-		}
-		if (i < rule.bodyEnd && cleaned[i] !== ';') {
-			continue;
-		}
-
-		const segment = cleaned.slice(segmentStart, i);
-		const colon = segment.indexOf(':');
-		if (colon >= 0) {
-			const rawName = segment.slice(0, colon);
-			const name = rawName.trim();
-			if (name) {
-				const rawValue = segment.slice(colon + 1);
-				const value = rawValue.trim();
-				const nameStart = segmentStart + rawName.length - rawName.trimStart().length;
-				const valueStart = segmentStart + colon + 1 + (rawValue.length - rawValue.trimStart().length);
-				declarations.push({
-					name,
-					nameStart,
-					nameEnd: nameStart + name.length,
-					value,
-					valueStart,
-					valueEnd: valueStart + value.length,
-				});
+	let segmentStart = start;
+	let i = start;
+	while (i <= end) {
+		const atEnd = i >= end;
+		if (!atEnd) {
+			const char = cleaned[i];
+			if (char === '"' || char === "'") {
+				i = skipString(cleaned, i);
+				continue;
+			}
+			if (char === '{') {
+				// 嵌套规则的选择器与规则体都不是当前区块的声明
+				const close = findMatchingBrace(cleaned, i);
+				i = close < 0 || close >= end ? end : close + 1;
+				segmentStart = i;
+				continue;
+			}
+			if (char !== ';') {
+				i++;
+				continue;
 			}
 		}
+		pushDeclaration(cleaned, segmentStart, i, declarations);
 		segmentStart = i + 1;
+		i++;
 	}
 	return declarations;
+}
+
+/** 解析单条 `name: value` 声明，保留原始偏移 */
+function pushDeclaration(text: string, start: number, end: number, declarations: CssDeclaration[]): void {
+	const segment = text.slice(start, end);
+	const colon = segment.indexOf(':');
+	if (colon < 0) {
+		return;
+	}
+	const rawName = segment.slice(0, colon);
+	const name = rawName.trim();
+	if (!name) {
+		return;
+	}
+	const rawValue = segment.slice(colon + 1);
+	const value = rawValue.trim();
+	const nameStart = start + rawName.length - rawName.trimStart().length;
+	const valueStart = start + colon + 1 + (rawValue.length - rawValue.trimStart().length);
+	declarations.push({
+		name,
+		nameStart,
+		nameEnd: nameStart + name.length,
+		value,
+		valueStart,
+		valueEnd: valueStart + value.length,
+	});
 }
 
 /** 按顶层逗号切分选择器列表，保留每项的原始偏移 */
@@ -160,34 +195,4 @@ function hasNestedBrace(text: string, start: number, end: number): boolean {
 	return false;
 }
 
-/** 跳过字符串（含转义），返回结束引号后的偏移 */
-function skipString(text: string, start: number): number {
-	const quote = text[start];
-	for (let i = start + 1; i < text.length; i++) {
-		if (text[i] === '\\') {
-			i++;
-		} else if (text[i] === quote) {
-			return i + 1;
-		}
-	}
-	return text.length;
-}
 
-/** 从 `{` 开始查找匹配的 `}`，跳过字符串 */
-function findMatchingBrace(text: string, open: number): number {
-	let depth = 1;
-	for (let i = open + 1; i < text.length; i++) {
-		const char = text[i];
-		if (char === '"' || char === "'") {
-			i = skipString(text, i) - 1;
-		} else if (char === '{') {
-			depth++;
-		} else if (char === '}') {
-			depth--;
-			if (depth === 0) {
-				return i;
-			}
-		}
-	}
-	return -1;
-}

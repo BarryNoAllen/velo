@@ -8,9 +8,17 @@ import { commonData, componentMap } from './data';
 import type { AttributeData, ComponentData } from './data';
 import { parseTemplateTags } from './templateText';
 import { getImportedComponentFields } from './customComponent';
+import { getCustomComponentNames } from './customData';
 
 /** 结构化标签：不按组件标签校验 */
 const STRUCTURAL_TAGS = new Set(['block', 'slot', 'import', 'template', 'script', 'style']);
+
+/** 未知标签提示，附带当前已加载的厂商组件，便于发现名称写错 */
+function unknownTagMessage(name: string): string {
+	const vendorNames = getCustomComponentNames();
+	const suffix = vendorNames.length ? ` Loaded vendor components: ${vendorNames.join(', ')}.` : '';
+	return `Unknown tag '${name}'. Custom components require <import>.${suffix}`;
+}
 
 /** 结构性 / 通用属性，始终允许 */
 const COMMON_ATTRIBUTES = [
@@ -33,29 +41,27 @@ const COMMON_ATTRIBUTES = [
  * 未知标签提供插入 `<import>` 的快速修复。
  */
 export function createTagDiagnosticPlugin(): LanguageServicePlugin {
-	// 全局属性与事件，按原样与小写同时登记
-	const globalAllowed = new Set<string>();
-	const allow = (name: string) => {
-		globalAllowed.add(name);
-		globalAllowed.add(name.toLowerCase());
-	};
-	for (const attr of commonData.attributes) {
-		allow(attr.name);
-	}
-	for (const event of commonData.events) {
-		allow(`on${event.name}`);
-		allow(`@${event.name}`);
-	}
-	for (const name of COMMON_ATTRIBUTES) {
-		allow(name);
-	}
-
-	const componentCache = new Map<string, Set<string>>();
-	const allowedForComponent = (component: ComponentData): Set<string> => {
-		const cached = componentCache.get(component.name);
-		if (cached) {
-			return cached;
+	/** 全局属性与事件，按原样与小写同时登记；每次诊断重新计算，保证厂商数据热更新后生效 */
+	const createGlobalAllowed = (): Set<string> => {
+		const allowed = new Set<string>();
+		const allow = (name: string) => {
+			allowed.add(name);
+			allowed.add(name.toLowerCase());
+		};
+		for (const attr of commonData.attributes) {
+			allow(attr.name);
 		}
+		for (const event of commonData.events) {
+			allow(`on${event.name}`);
+			allow(`@${event.name}`);
+		}
+		for (const name of COMMON_ATTRIBUTES) {
+			allow(name);
+		}
+		return allowed;
+	};
+
+	const allowedForComponent = (component: ComponentData, globalAllowed: Set<string>): Set<string> => {
 		const allowed = new Set(globalAllowed);
 		for (const attr of component.attributes ?? []) {
 			allowed.add(attr.name);
@@ -67,12 +73,11 @@ export function createTagDiagnosticPlugin(): LanguageServicePlugin {
 			allowed.add(`on${event.name}`.toLowerCase());
 			allowed.add(`@${event.name}`.toLowerCase());
 		}
-		componentCache.set(component.name, allowed);
 		return allowed;
 	};
 
 	/** 自定义组件：全局属性 + 对外字段 */
-	const allowedForCustom = (fields: string[]): Set<string> => {
+	const allowedForCustom = (fields: string[], globalAllowed: Set<string>): Set<string> => {
 		const allowed = new Set(globalAllowed);
 		for (const field of fields) {
 			allowed.add(field);
@@ -129,6 +134,7 @@ export function createTagDiagnosticPlugin(): LanguageServicePlugin {
 					for (const [name, fields] of imported) {
 						importedByLower.set(name.toLowerCase(), fields);
 					}
+					const globalAllowed = createGlobalAllowed();
 
 					const diagnostics: Diagnostic[] = [];
 					for (const tag of tags) {
@@ -148,7 +154,7 @@ export function createTagDiagnosticPlugin(): LanguageServicePlugin {
 									start: document.positionAt(tag.start + 1),
 									end: document.positionAt(tag.start + 1 + tag.name.length),
 								},
-								message: `Unknown tag '${tag.name}'. Custom components must be declared with <import>.`,
+								message: unknownTagMessage(tag.name),
 								severity: DiagnosticSeverity.Warning,
 								source: 'velo-quickapp',
 							});
@@ -160,7 +166,7 @@ export function createTagDiagnosticPlugin(): LanguageServicePlugin {
 							continue;
 						}
 
-						const allowed = component ? allowedForComponent(component) : allowedForCustom(customFields!);
+						const allowed = component ? allowedForComponent(component, globalAllowed) : allowedForCustom(customFields!, globalAllowed);
 						for (const attr of tag.attributes) {
 							const attrLower = attr.name.toLowerCase();
 							if (
@@ -184,25 +190,44 @@ export function createTagDiagnosticPlugin(): LanguageServicePlugin {
 								continue;
 							}
 							const values = attributeValues(component, attr.name);
-							if (!values || attr.valueStart === undefined) {
+							if (attr.valueStart === undefined) {
 								continue;
 							}
 							const raw = text.slice(attr.valueStart, attr.valueEnd ?? attr.valueStart).trim();
 							if (!raw || raw.includes('{{')) {
 								continue;
 							}
-							if (values.some(value => value.toLowerCase() === raw.toLowerCase())) {
+							if (values) {
+								if (values.some(value => value.toLowerCase() === raw.toLowerCase())) {
+									continue;
+								}
+								diagnostics.push({
+									range: {
+										start: document.positionAt(attr.valueStart),
+										end: document.positionAt(attr.valueEnd ?? attr.valueStart),
+									},
+									message: `'${raw}' is not a valid value for '${attr.name}' on <${tag.name}>. Expected: ${values.join(' | ')}.`,
+									severity: DiagnosticSeverity.Warning,
+									source: 'velo-quickapp',
+								});
 								continue;
 							}
-							diagnostics.push({
-								range: {
-									start: document.positionAt(attr.valueStart),
-									end: document.positionAt(attr.valueEnd ?? attr.valueStart),
-								},
-								message: `'${raw}' is not a valid value for '${attr.name}' on <${tag.name}>. Expected: ${values.join(' | ')}.`,
-								severity: DiagnosticSeverity.Warning,
-								source: 'velo-quickapp',
-							});
+							// 布尔属性只接受 true/false（兼容 HTML 写法 disabled="disabled"）
+							if (findAttributeDefinition(component, attr.name)?.type === 'boolean') {
+								const lower = raw.toLowerCase();
+								if (lower === 'true' || lower === 'false' || lower === attrLower) {
+									continue;
+								}
+								diagnostics.push({
+									range: {
+										start: document.positionAt(attr.valueStart),
+										end: document.positionAt(attr.valueEnd ?? attr.valueStart),
+									},
+									message: `'${raw}' is not a valid value for '${attr.name}' on <${tag.name}>. Expected: true | false.`,
+									severity: DiagnosticSeverity.Warning,
+									source: 'velo-quickapp',
+								});
+							}
 						}
 
 						// 必填属性（数据标记 required 时生效）
@@ -283,10 +308,17 @@ export function createTagDiagnosticPlugin(): LanguageServicePlugin {
 
 /** 取属性定义的枚举候选值（组件私有优先，其次公共属性） */
 function attributeValues(component: ComponentData | undefined, name: string): string[] | undefined {
+	const data = findAttributeDefinition(component, name);
+	return data?.values?.length ? data.values : undefined;
+}
+
+function findAttributeDefinition(
+	component: ComponentData | undefined,
+	name: string
+): AttributeData | undefined {
 	const lower = name.toLowerCase();
 	const local = (component?.attributes ?? []).find(attr => attr.name.toLowerCase() === lower);
-	const data = local ?? findCommonAttribute(name);
-	return data?.values?.length ? data.values : undefined;
+	return local ?? findCommonAttribute(name);
 }
 
 function findCommonAttribute(name: string): AttributeData | undefined {

@@ -3,12 +3,20 @@ import type { CompletionItem, Diagnostic } from 'vscode-languageserver-types';
 import { CompletionItemKind, DiagnosticSeverity, InsertTextFormat, MarkupKind } from 'vscode-languageserver-types';
 import { URI } from 'vscode-uri';
 import { MODULE_MAP, MODULES } from './moduleData';
-import { skipString } from './propsDiagnostic';
+import { skipComment, skipString } from './scan';
+import { collectLocalScriptModules, isScriptFile } from './localModules';
+import { readResourceDirectory, resolveCompletionTarget } from './resourcePaths';
 import type { MethodData, ModuleData, ModuleParamData } from './moduleData';
 
 interface ImportSourceContext {
 	prefix: string;
 	prefixStart: number;
+}
+
+/** `import` / `import f` 这类未进入字符串的导入语句上下文 */
+interface ImportStatementContext {
+	prefix: string;
+	statementStart: number;
 }
 
 interface MemberContext {
@@ -53,6 +61,11 @@ export function createModuleApiPlugin(): LanguageServicePlugin {
 				return context.decodeEmbeddedDocumentUri(URI.parse(document.uri)) !== undefined;
 			};
 
+			/** 内嵌脚本对应的 `.ux` 文件路径，用于扫描本地脚本 */
+			const resolveRootPath = (documentUri: string): string | undefined => {
+				return context.decodeEmbeddedDocumentUri(URI.parse(documentUri))?.[0].fsPath;
+			};
+
 			return {
 				isAdditionalCompletion: true,
 
@@ -63,9 +76,24 @@ export function createModuleApiPlugin(): LanguageServicePlugin {
 					const text = document.getText();
 					const offset = document.offsetAt(position);
 
+					const statement = importStatementContext(text, offset);
+					if (statement) {
+						return completeImportStatements(
+							document,
+							offset,
+							statement,
+							resolveRootPath(document.uri)
+						);
+					}
+
 					const source = importSourceContext(text, offset);
 					if (source) {
-						return completeModulePaths(document, offset, source);
+						return completeImportSource(
+							document,
+							offset,
+							source,
+							resolveRootPath(document.uri)
+						);
 					}
 
 					const bindings = moduleBindings(text);
@@ -124,6 +152,103 @@ export function createModuleApiPlugin(): LanguageServicePlugin {
 	};
 }
 
+/** `import` / `import f` / `import f from` 这类未进入字符串的导入语句上下文 */
+function importStatementContext(text: string, offset: number): ImportStatementContext | undefined {
+	const lineStart = text.lastIndexOf('\n', offset - 1) + 1;
+	// 允许末尾空格：`import fetch ` 与 `import fetch from ` 都应继续提示
+	const before = text.slice(lineStart, offset).replace(/\s+$/, '');
+	const statement = /^([ \t]*)(import)(?:\s+([A-Za-z_$][\w$]*))?$/.exec(before);
+	if (statement) {
+		return { prefix: statement[3] ?? '', statementStart: lineStart + statement[1].length };
+	}
+	const from = /^([ \t]*)(import)\s+([A-Za-z_$][\w$]*)\s+from$/.exec(before);
+	if (from) {
+		return { prefix: from[3], statementStart: lineStart + from[1].length };
+	}
+	return undefined;
+}
+
+/** 模块的默认导入名：`@system.fetch` → `fetch` */
+function moduleAlias(module: ModuleData): string {
+	return module.name.slice(module.name.lastIndexOf('.') + 1);
+}
+
+function startsWithPrefix(value: string, prefix: string): boolean {
+	return !prefix || value.toLowerCase().startsWith(prefix.toLowerCase());
+}
+
+/**
+ * 整句导入补全：
+ * - 系统接口优先（`0_` 前缀），按默认导入名过滤，如 `import f` → `import fetch from '@system.fetch';`；
+ * - 其次是本地 js/ts 的导出项（`1_` 前缀），按 `.ux` 所在目录层级排序。
+ */
+function completeImportStatements(
+	document: { positionAt(offset: number): { line: number; character: number } },
+	offset: number,
+	context: ImportStatementContext,
+	uxPath: string | undefined
+) {
+	const range = {
+		start: document.positionAt(context.statementStart),
+		end: document.positionAt(offset),
+	};
+	const items: CompletionItem[] = [];
+	for (const module of MODULES) {
+		const alias = moduleAlias(module);
+		if (!startsWithPrefix(alias, context.prefix) && !startsWithPrefix(module.name, context.prefix)) {
+			continue;
+		}
+		const statement = `import ${alias} from '${module.name}';`;
+		items.push({
+			label: statement,
+			kind: CompletionItemKind.Module,
+			detail: `${module.description}（快应用 ${module.version}）`,
+			// textEdit 覆盖整行，filterText 必须以整句开头，否则会被编辑器按“import xx”过滤掉
+			filterText: statement,
+			sortText: '0_' + alias,
+			documentation: {
+				kind: MarkupKind.Markdown,
+				value: moduleMarkdown(module),
+			},
+			textEdit: { range, newText: statement },
+			insertTextFormat: InsertTextFormat.PlainText,
+		});
+	}
+
+	if (uxPath) {
+		let localCount = 0;
+		for (const local of collectLocalScriptModules(uxPath)) {
+			for (const exported of local.exports) {
+				if (localCount >= 80) {
+					break;
+				}
+				if (!startsWithPrefix(exported.name, context.prefix)) {
+					continue;
+				}
+				const statement = exported.isDefault
+					? `import ${exported.name} from '${local.specifier}';`
+					: `import { ${exported.name} } from '${local.specifier}';`;
+				localCount++;
+				items.push({
+					label: statement,
+					kind: CompletionItemKind.Module,
+					detail: `本地脚本 ${local.specifier}`,
+					// 同样覆盖整行，使用整句作为过滤文本
+					filterText: statement,
+					sortText: `1_${local.depth}_${local.specifier}`,
+					documentation: {
+						kind: MarkupKind.Markdown,
+						value: `从本地脚本 \`${local.specifier}\` 导入 \`${exported.name}\`。`,
+					},
+					textEdit: { range, newText: statement },
+					insertTextFormat: InsertTextFormat.PlainText,
+				});
+			}
+		}
+	}
+	return items.length ? { isIncomplete: true, items } : undefined;
+}
+
 /** `import x from '...'`、`import '...'` 与 `require('...')` 的来源字符串。 */
 function importSourceContext(text: string, offset: number): ImportSourceContext | undefined {
 	const match = /\b(?:import\s+(?:[A-Za-z_$][\w$]*\s+from\s+)?|require\s*\(\s*)(['"])([^'"]*)$/.exec(
@@ -136,18 +261,31 @@ function importSourceContext(text: string, offset: number): ImportSourceContext 
 	return { prefix, prefixStart: offset - prefix.length };
 }
 
-function completeModulePaths(
+/** 引号内导入路径：系统模块 + 相对路径的本地脚本 */
+function completeImportSource(
+	document: { positionAt(offset: number): { line: number; character: number } },
+	offset: number,
+	context: ImportSourceContext,
+	uxPath: string | undefined
+) {
+	const items = modulePathItems(document, offset, context);
+	// 本地路径仅在相对路径或空前缀时参与，避免与 `@system` 模块混淆
+	if (uxPath && (context.prefix === '' || context.prefix.startsWith('.') || context.prefix.startsWith('/'))) {
+		items.push(...localPathItems(document, offset, context, uxPath));
+	}
+	return items.length ? { isIncomplete: true, items } : undefined;
+}
+
+function modulePathItems(
 	document: { positionAt(offset: number): { line: number; character: number } },
 	offset: number,
 	context: ImportSourceContext
-) {
+): CompletionItem[] {
 	const range = {
 		start: document.positionAt(context.prefixStart),
 		end: document.positionAt(offset),
 	};
-	const items: CompletionItem[] = MODULES.filter(
-		module => !context.prefix || module.name.startsWith(context.prefix)
-	).map(module => ({
+	return MODULES.filter(module => matchesModulePrefix(module, context.prefix)).map(module => ({
 		label: module.name,
 		kind: CompletionItemKind.Module,
 		detail: `${module.description}（快应用 ${module.version}）`,
@@ -160,7 +298,77 @@ function completeModulePaths(
 		textEdit: { range, newText: module.name },
 		insertTextFormat: InsertTextFormat.PlainText,
 	}));
-	return items.length ? { isIncomplete: true, items } : undefined;
+}
+
+/**
+ * 模块路径前缀匹配：
+ * - `@system.f` 按完整模块路径匹配；
+ * - `@f` / `@fetch` 等省略 system/service 的写法按默认导入名匹配，关联到 `@system.fetch`。
+ */
+function matchesModulePrefix(module: ModuleData, prefix: string): boolean {
+	if (!prefix || module.name.startsWith(prefix)) {
+		return true;
+	}
+	const alias = moduleAlias(module);
+	if (prefix.startsWith('@')) {
+		const bare = prefix.slice(1);
+		// 已经输入 @system / @service 前缀时只按路径匹配，避免混入同首字母的其它模块
+		if (bare.startsWith('system') || bare.startsWith('service')) {
+			return false;
+		}
+		return startsWithPrefix(alias, bare);
+	}
+	return startsWithPrefix(alias, prefix);
+}
+
+/** 引号内 `./`、`../`、`/` 后的本地脚本路径补全 */
+function localPathItems(
+	document: { positionAt(offset: number): { line: number; character: number } },
+	offset: number,
+	context: ImportSourceContext,
+	uxPath: string
+): CompletionItem[] {
+	const target = resolveCompletionTarget(uxPath, context.prefix);
+	const entries = readResourceDirectory(target.dir);
+	if (!entries) {
+		return [];
+	}
+	const range = {
+		start: document.positionAt(offset - target.prefix.length),
+		end: document.positionAt(offset),
+	};
+	const items: CompletionItem[] = [];
+	for (const entry of entries) {
+		if (entry.name.startsWith('.') || !entry.name.toLowerCase().startsWith(target.prefix.toLowerCase())) {
+			continue;
+		}
+		if (entry.directory) {
+			items.push({
+				label: entry.name + '/',
+				kind: CompletionItemKind.Folder,
+				detail: '目录',
+				filterText: entry.name,
+				sortText: '1_' + entry.name,
+				// 目录不补结尾 `/`，由用户继续输入 `/` 时再次触发补全
+				textEdit: { range, newText: entry.name },
+				insertTextFormat: InsertTextFormat.PlainText,
+			});
+			continue;
+		}
+		if (!isScriptFile(entry.name)) {
+			continue;
+		}
+		items.push({
+			label: entry.name,
+			kind: CompletionItemKind.File,
+			detail: '本地脚本',
+			filterText: entry.name,
+			sortText: '1_' + entry.name,
+			textEdit: { range, newText: entry.name },
+			insertTextFormat: InsertTextFormat.PlainText,
+		});
+	}
+	return items;
 }
 
 /** 解析官方默认导入及 const / let / var 的 require 别名。 */
@@ -430,7 +638,7 @@ function validateModuleMembers(
 		const alias = match[1];
 		const member = match[2];
 		const module = bindings.get(alias);
-		if (!module) {
+		if (!module || module.open) {
 			continue;
 		}
 		const memberStart = index + match[0].lastIndexOf(member);
@@ -458,18 +666,6 @@ function validateModuleMembers(
 			source: 'velo-quickapp',
 		});
 	}
-}
-
-function skipComment(text: string, start: number): number {
-	if (text[start] === '/' && text[start + 1] === '/') {
-		const lineEnd = text.indexOf('\n', start);
-		return lineEnd < 0 ? text.length : lineEnd;
-	}
-	if (text[start] === '/' && text[start + 1] === '*') {
-		const end = text.indexOf('*/', start + 2);
-		return end < 0 ? text.length : end + 2;
-	}
-	return -1;
 }
 
 /** 标记字符串与注释区间，避免在它们内部做成员检查 */

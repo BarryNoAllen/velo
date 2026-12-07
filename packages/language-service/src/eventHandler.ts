@@ -157,7 +157,7 @@ export function createEventHandlerPlugin(): LanguageServicePlugin {
 									start: document.positionAt(start),
 									end: document.positionAt(start + name.length),
 								},
-								message: `Event handler '${name}' is not defined in 'methods'.`,
+								message: `Event handler '${name}' is not defined.`,
 								severity: DiagnosticSeverity.Error,
 								source: 'velo-quickapp',
 							});
@@ -203,7 +203,7 @@ export function createEventHandlerPlugin(): LanguageServicePlugin {
 							if (!HANDLER_NAME.test(name) || handlers.has(name)) {
 								continue;
 							}
-							const insertion = findMethodsInsertion(rootText, name);
+							const insertion = findMethodInsertion(rootText, name);
 							if (!insertion) {
 								return undefined;
 							}
@@ -263,7 +263,7 @@ function isEventAttribute(name: string, known: Set<string>): boolean {
 
 /**
  * 收集可作为事件处理器的名称：
- * `methods` 等区块字段 + `export default` 顶层成员（生命周期方法等）。
+ * `export default` 顶层成员（生命周期、自定义方法与数据区块字段）。
  * 没有 script 区块时返回 undefined。
  */
 function collectHandlerNames(rootText: string): Set<string> | undefined {
@@ -293,8 +293,8 @@ function collectHandlerNames(rootText: string): Set<string> | undefined {
 	return names;
 }
 
-/** 计算在 methods 区块中插入方法声明的偏移与文本 */
-function findMethodsInsertion(rootText: string, name: string): { offset: number; text: string } | undefined {
+/** 计算在组件顶层插入方法声明的偏移与文本（快应用没有 methods 区块） */
+function findMethodInsertion(rootText: string, name: string): { offset: number; text: string } | undefined {
 	const scriptBlock = parseUxBlocks(rootText).find(block => block.tag === 'script');
 	if (!scriptBlock) {
 		return undefined;
@@ -308,19 +308,17 @@ function findMethodsInsertion(rootText: string, name: string): { offset: number;
 	if (componentOpen < 0) {
 		return undefined;
 	}
-
-	const pattern = /\bmethods\s*:\s*\{/g;
-	pattern.lastIndex = exportIndex;
-	const match = pattern.exec(code);
-	if (match) {
-		const open = match.index + match[0].length - 1;
-		return {
-			offset: scriptBlock.contentStart + open + 1,
-			text: `\n    ${name}() {}\n`,
-		};
+	const close = findMatching(code, componentOpen);
+	if (close < 0) {
+		return undefined;
 	}
+	let before = close - 1;
+	while (before > componentOpen && /\s/.test(code[before])) {
+		before--;
+	}
+	const separator = before === componentOpen || code[before] === ',' ? '' : ',';
 	return {
-		offset: scriptBlock.contentStart + componentOpen + 1,
-		text: `\n  methods: {\n    ${name}() {}\n  },\n`,
+		offset: scriptBlock.contentStart + close,
+		text: `${separator}\n  ${name}() {}\n`,
 	};
 }

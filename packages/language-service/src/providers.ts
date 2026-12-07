@@ -16,8 +16,17 @@ function toEventAttributes(events: EventData[]): IAttributeData[] {
 	});
 }
 
-function toAttribute({ name, description, values }: AttributeData): IAttributeData {
-	return { name, description, values: values?.map(value => ({ name: value })) };
+function attributeValueNames(attribute: AttributeData): string[] | undefined {
+	if (attribute.values?.length) {
+		return attribute.values;
+	}
+	// 布尔属性同样给出取值建议，避免引号内为空时没有任何提示
+	return attribute.type === 'boolean' ? ['true', 'false'] : undefined;
+}
+
+function toAttribute({ name, description, type, values }: AttributeData): IAttributeData {
+	const valueNames = attributeValueNames({ name, type, values });
+	return { name, description, values: valueNames?.map(value => ({ name: value })) };
 }
 
 /** 组件私有属性 + 私有事件 */
@@ -39,27 +48,27 @@ function toTagData(component: ComponentData): ITagData {
 
 /** HTML 数据源：组件标签、公共/私有属性、公共/私有事件、枚举值 */
 export function createQuickAppHtmlDataProvider(): IHTMLDataProvider {
-	const globalAttributes: IAttributeData[] = [
+	// 数据可能随厂商私有配置热更新，所有数据都在请求时读取
+	const globalAttributes = (): IAttributeData[] => [
 		...commonData.attributes.map(toAttribute),
 		...toEventAttributes(commonData.events),
 	];
 
-	const tagDataList = components.map(toTagData);
-
 	return {
 		getId: () => 'velo-quickapp',
 		isApplicable: () => true,
-		provideTags: () => tagDataList,
+		provideTags: () => components.map(toTagData),
 		provideAttributes: (tag?: string) => {
+			const attributes = globalAttributes();
 			const component = tag ? componentMap.get(tag.toLowerCase()) : undefined;
-			return component ? [...globalAttributes, ...toComponentAttributes(component)] : globalAttributes;
+			return component ? [...attributes, ...toComponentAttributes(component)] : attributes;
 		},
 		provideValues: (tag: string | undefined, attribute: string): IValueData[] => {
 			const component = tag ? componentMap.get(tag.toLowerCase()) : undefined;
 			const matched = [...commonData.attributes, ...(component?.attributes ?? [])].find(
 				item => item.name === attribute
 			);
-			return matched?.values?.map(name => ({ name })) ?? [];
+			return (matched ? attributeValueNames(matched) : undefined)?.map(name => ({ name })) ?? [];
 		},
 	};
 }
@@ -68,23 +77,23 @@ function toPropertyData({ name, description, values }: StyleData): IPropertyData
 	return { name, description, values: values?.map(value => ({ name: value })) };
 }
 
-/** CSS 数据源：公共样式 + 各组件私有样式（一期全量提供） */
+/** CSS 数据源：公共样式 + 各组件私有样式（请求时实时合并，支持热更新） */
 export function createQuickAppCssDataProvider(): ICSSDataProvider {
-	const properties = new Map<string, IPropertyData>();
-	for (const style of commonData.styles) {
-		properties.set(style.name, toPropertyData(style));
-	}
-	for (const component of components) {
-		for (const style of getComponentStyles(component)) {
-			if (!properties.has(style.name)) {
+	return {
+		provideProperties: () => {
+			const properties = new Map<string, IPropertyData>();
+			for (const style of commonData.styles) {
 				properties.set(style.name, toPropertyData(style));
 			}
-		}
-	}
-	const propertyList = [...properties.values()];
-
-	return {
-		provideProperties: () => propertyList,
+			for (const component of components) {
+				for (const style of getComponentStyles(component)) {
+					if (!properties.has(style.name)) {
+						properties.set(style.name, toPropertyData(style));
+					}
+				}
+			}
+			return [...properties.values()];
+		},
 		provideAtDirectives: () => [],
 		providePseudoClasses: () => [],
 		providePseudoElements: () => [],

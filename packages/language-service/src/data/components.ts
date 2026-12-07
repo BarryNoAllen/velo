@@ -1480,5 +1480,3 @@ export const components: ComponentData[] = [
 		],
 	},
 ];
-
-export const componentMap = new Map(components.map(component => [component.name, component]));

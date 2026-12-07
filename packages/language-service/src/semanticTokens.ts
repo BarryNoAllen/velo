@@ -2,7 +2,7 @@ import type { LanguageServicePlugin, SemanticToken } from '@volar/language-servi
 import { URI } from 'vscode-uri';
 import { INSTANCE_APIS } from './scriptData';
 import { collectFields } from './scriptTypes';
-import { skipString } from './propsDiagnostic';
+import { skipComment, skipString } from './scan';
 
 /** 语义 token 类型，索引需按客户端实际 legend 查找 */
 const TOKEN_TYPES = ['variable', 'property', 'method', 'function'];
@@ -14,7 +14,6 @@ const SECTION_TYPES: Record<string, string> = {
 	protected: 'variable',
 	private: 'variable',
 	computed: 'property',
-	methods: 'method',
 	options: 'method',
 };
 
@@ -84,18 +83,6 @@ export function createSemanticTokensPlugin(): LanguageServicePlugin {
 			};
 		},
 	};
-}
-
-function skipComment(text: string, start: number): number {
-	if (text[start] === '/' && text[start + 1] === '/') {
-		const lineEnd = text.indexOf('\n', start);
-		return lineEnd < 0 ? text.length : lineEnd;
-	}
-	if (text[start] === '/' && text[start + 1] === '*') {
-		const end = text.indexOf('*/', start + 2);
-		return end < 0 ? text.length : end + 2;
-	}
-	return -1;
 }
 
 /** 标记字符串与注释区间，避免把其中的 `this.x` 当作字段引用 */

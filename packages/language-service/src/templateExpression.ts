@@ -10,10 +10,17 @@ import {
 	TextEdit as TextEditNamespace,
 } from 'vscode-languageserver-types';
 import { URI } from 'vscode-uri';
+import { findMatchingToken as findMatching, skipComment, skipString } from './scan';
 import { parseUxBlocks } from '@velo/language-core';
 import { findAttributeValueContext, offsetToPosition, parseTemplateTags } from './templateText';
+import { APP_LIFECYCLE_METHODS, LIFECYCLE_METHODS } from './scriptData';
 
-/** 组件实例上的一个可用字段，来源于 script 的 data / private / props / computed / methods */
+/** 生命周期方法不是可插值的字段，也不应作为事件处理器候选 */
+const LIFECYCLE_NAMES = new Set(
+	[...LIFECYCLE_METHODS, ...APP_LIFECYCLE_METHODS].map(method => method.name)
+);
+
+/** 组件实例上的一个可用字段，来源于 script 的 data / private / props / computed 与顶层方法 */
 interface FieldInfo {
 	name: string;
 	/** 所属区块，用于提示来源 */
@@ -219,8 +226,8 @@ const SECTION_LABELS: Record<string, string> = {
 };
 
 /**
- * 模板表达式补全：`{{ }}` 内补全 script 中定义的 data / props / computed / methods 字段，
- * 事件属性值补全 methods 方法；并支持字段的定义跳转、查找引用与重命名。
+ * 模板表达式补全：`{{ }}` 内补全 script 中定义的 data / props / computed 字段与顶层方法，
+ * 事件属性值补全顶层方法；并支持字段的定义跳转、查找引用与重命名。
  * 仅处理 template 的 html 虚拟文档，脚本字段从根 `.ux` 快照读取。
  */
 export function createTemplateExpressionPlugin(): LanguageServicePlugin {
@@ -531,8 +538,8 @@ export function createTemplateExpressionPlugin(): LanguageServicePlugin {
 										start: document.positionAt(identifierStart),
 										end: document.positionAt(identifierStart + identifier.length),
 									},
-									message: `'${identifier}' is not defined. Check data / props / computed / methods in <script>.`,
-									severity: DiagnosticSeverity.Warning,
+									message: `'${identifier}' is not defined.`,
+									severity: DiagnosticSeverity.Error,
 									source: 'velo-quickapp',
 								});
 							}
@@ -548,7 +555,7 @@ export function createTemplateExpressionPlugin(): LanguageServicePlugin {
 									end: document.positionAt(at + name.length),
 								},
 								message: `Property '${name}' is not defined on ${issue.ownerKind} '${chain.rootName ?? 'literal'}'.`,
-								severity: DiagnosticSeverity.Warning,
+								severity: DiagnosticSeverity.Error,
 								source: 'velo-quickapp',
 							});
 						}
@@ -563,8 +570,8 @@ export function createTemplateExpressionPlugin(): LanguageServicePlugin {
 									start: document.positionAt(at),
 									end: document.positionAt(at + usage.name.length),
 								},
-								message: `'${usage.name}' is not defined. Check filters defined in <script>.`,
-								severity: DiagnosticSeverity.Warning,
+								message: `'${usage.name}' is not defined.`,
+								severity: DiagnosticSeverity.Error,
 								source: 'velo-quickapp',
 							});
 						}
@@ -594,6 +601,9 @@ function completeExpression(
 
 	const items: CompletionItem[] = [];
 	for (const field of fields) {
+		if (field.isMethod && LIFECYCLE_NAMES.has(field.name)) {
+			continue;
+		}
 		if (word && !field.name.startsWith(word)) {
 			continue;
 		}
@@ -1002,7 +1012,7 @@ function filterUsages(expr: string): { name: string; index: number }[] {
 	return usages;
 }
 
-/** 事件属性值（`@click="|"` / `onclick="|"`）补全 methods 方法 */
+/** 事件属性值（`@click="|"` / `onclick="|"`）补全顶层方法 */
 function completeEventHandlers(
 	document: { positionAt(offset: number): { line: number; character: number } },
 	text: string,
@@ -1023,7 +1033,7 @@ function completeEventHandlers(
 
 	const items: CompletionItem[] = [];
 	for (const field of fields) {
-		if (!field.isMethod) {
+		if (!field.isMethod || LIFECYCLE_NAMES.has(field.name)) {
 			continue;
 		}
 		if (word && !field.name.startsWith(word)) {
@@ -1056,7 +1066,8 @@ function findExpressionContext(text: string, offset: number): ExpressionContext 
 	if (open < 0) {
 		return undefined;
 	}
-	const closedBefore = text.lastIndexOf('}}', offset);
+	// 光标紧贴 `}}` 前时，这个 `}}` 从 offset 开始，不能算作已闭合
+	const closedBefore = text.lastIndexOf('}}', offset - 1);
 	if (closedBefore > open) {
 		return undefined;
 	}
@@ -1114,7 +1125,7 @@ function extractFields(code: string): FieldInfo[] {
 
 	const fields: FieldInfo[] = [];
 	const seen = new Set<string>();
-	for (const section of ['data', 'public', 'protected', 'private', 'props', 'computed', 'methods']) {
+	for (const section of ['data', 'public', 'protected', 'private', 'props', 'computed']) {
 		const value = findPropertyValue(code, brace, end, section);
 		if (!value) {
 			continue;
@@ -1129,12 +1140,29 @@ function extractFields(code: string): FieldInfo[] {
 			fields.push({
 				name: entry.name,
 				section,
-				isMethod: section === 'methods',
+				isMethod: false,
 				offset: entry.offset,
 				values: exposeEnum ? enumValuesForEntry(code, entry) : undefined,
 				valueType: fieldValueType(code, entry, section),
 			});
 		}
+	}
+	// 快应用没有 methods 区块，组件方法直接定义在生命周期同级
+	for (const entry of extractObjectEntries(code, brace)) {
+		if (!entry.name || seen.has(`methods:${entry.name}`)) {
+			continue;
+		}
+		if (entry.bodyStart === undefined && !(entry.valueStart !== undefined && isFunctionEntry(code, entry))) {
+			continue;
+		}
+		seen.add(`methods:${entry.name}`);
+		fields.push({
+			name: entry.name,
+			section: 'methods',
+			isMethod: true,
+			offset: entry.offset,
+			valueType: fieldValueType(code, entry, 'methods'),
+		});
 	}
 	return fields;
 }
@@ -1698,67 +1726,6 @@ function findValueEnd(code: string, start: number, limit: number): number {
 	return limit;
 }
 
-/** 找到与 openIndex 处括号匹配的闭合下标 */
-function findMatching(code: string, openIndex: number, open: string, close: string): number {
-	let depth = 0;
-	for (let i = openIndex; i < code.length; i++) {
-		const c = code[i];
-		const commentEnd = skipComment(code, i);
-		if (commentEnd >= 0) {
-			i = commentEnd - 1;
-			continue;
-		}
-		if (c === '"' || c === "'" || c === '`') {
-			i = skipString(code, i) - 1;
-			continue;
-		}
-		if (c === open) {
-			depth++;
-		} else if (c === close) {
-			depth--;
-			if (depth === 0) {
-				return i;
-			}
-		}
-	}
-	return -1;
-}
-
-/** 跳过注释，返回注释之后的下标；不在注释处返回 -1 */
-function skipComment(code: string, i: number): number {
-	if (code[i] === '/' && code[i + 1] === '/') {
-		const nl = code.indexOf('\n', i);
-		return nl < 0 ? code.length : nl + 1;
-	}
-	if (code[i] === '/' && code[i + 1] === '*') {
-		const end = code.indexOf('*/', i + 2);
-		return end < 0 ? code.length : end + 2;
-	}
-	return -1;
-}
-
-/** 跳过字符串字面量，返回闭合引号之后的下标（未闭合时在换行处停止） */
-function skipString(code: string, i: number): number {
-	const quote = code[i];
-	i++;
-	while (i < code.length) {
-		const c = code[i];
-		if (c === '\\') {
-			i += 2;
-			continue;
-		}
-		if (c === quote) {
-			return i + 1;
-		}
-		// 单行字符串遇到换行视为未闭合，避免吞掉后续代码
-		if (c === '\n' && quote !== '`') {
-			return i;
-		}
-		i++;
-	}
-	return i;
-}
-
 /** 提取自定义组件对外暴露的属性名（public / props） */
 export function extractPublicFields(uxText: string): string[] {
 	return extractModelFromUx(uxText).fields
@@ -1786,7 +1753,7 @@ export interface ComponentField {
 	offset: number;
 }
 
-/** 提取组件实例字段（data/public/private/props/computed/methods） */
+/** 提取组件实例字段（data/public/private/props/computed 与顶层方法） */
 export function extractComponentFields(uxText: string): ComponentField[] {
 	return extractModelFromUx(uxText).fields.map(field => ({
 		name: field.name,

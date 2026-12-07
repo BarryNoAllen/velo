@@ -48,19 +48,14 @@ export function createEventDefinitionPlugin(): LanguageServicePlugin {
 					}
 					const code = rootText.slice(scriptBlock.contentStart, scriptBlock.contentEnd);
 
-					// 优先在 methods 区块内查找，找不到时全局兜底
-					const methodsIndex = code.search(/\bmethods\b\s*[:{]/);
-					const searchStart = methodsIndex >= 0 ? methodsIndex : 0;
+					// 快应用没有 methods 区块，直接在组件顶层查找方法声明
 					const escaped = escapeRegExp(name);
 					const defRe = new RegExp(`(^|[^\\w$.])(${escaped})\\s*[:(]`, 'g');
 					let match: RegExpExecArray | null;
 					let found = -1;
 					while ((match = defRe.exec(code))) {
-						const index = match.index + match[0].indexOf(match[2]);
-						if (index >= searchStart) {
-							found = index;
-							break;
-						}
+						found = match.index + match[0].indexOf(match[2]);
+						break;
 					}
 					if (found < 0) {
 						return undefined;

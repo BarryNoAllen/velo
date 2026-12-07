@@ -91,7 +91,6 @@ export function injectThisType(content: string): ThisTypeInjection | undefined {
 		'\tprivate?: any;',
 		'\tprops?: any;',
 		'\tcomputed?: any;',
-		'\tmethods?: any;',
 		'\texternalClasses?: any;',
 		'\tdirectives?: any;',
 		'\t[key: string]: any;',
@@ -172,17 +171,8 @@ function collectThisFields(text: string, root: ComponentObjectRange): TypeField[
 				}
 				break;
 			}
-			case 'methods': {
-				if (nestedClose < 0) {
-					break;
-				}
-				for (const entry of scanMembers(text, member.valueStart!, nestedClose)) {
-					add(entry.name, '(...args: any[]) => any');
-				}
-				break;
-			}
 			default:
-				// 顶层生命周期函数与过滤器函数也可以被 `this.xxx` 访问
+				// 顶层生命周期、自定义方法与过滤器函数都可以被 `this.xxx` 访问
 				if (member.method) {
 					add(member.name, '(...args: any[]) => any');
 				}

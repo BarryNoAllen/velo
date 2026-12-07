@@ -8,6 +8,7 @@ import {
 	MarkupKind,
 } from 'vscode-languageserver-types';
 import { URI } from 'vscode-uri';
+import { findMatchingBrace, skipComment, skipString } from './scan';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { extractComponentFields, extractPublicFieldValues } from './templateExpression';
@@ -275,7 +276,7 @@ export function createCustomComponentPlugin(): LanguageServicePlugin {
 									start: document.positionAt(valueStart),
 									end: document.positionAt(valueStart + value.length),
 								},
-								message: `Unknown component '${value}' in 'is'. Expected an imported or built-in component.`,
+								message: `Unknown component '${value}' in 'is'.`,
 								severity: DiagnosticSeverity.Warning,
 								source: 'velo-quickapp',
 							});
@@ -669,14 +670,14 @@ function extractComponentEvents(uxText: string): ComponentEvent[] {
 function collectScriptEvents(text: string, start: number, end: number, events: ComponentEvent[]): void {
 	let i = start;
 	while (i < end) {
-		const commentEnd = skipScriptComment(text, i, end);
+		const commentEnd = skipComment(text, i);
 		if (commentEnd > i) {
 			i = commentEnd;
 			continue;
 		}
 		const c = text[i];
 		if (c === '"' || c === "'" || c === '`') {
-			i = skipScriptString(text, i, end);
+			i = skipString(text, i);
 			continue;
 		}
 		if (text.startsWith('this', i) && (i === start || !/[\w$]/.test(text[i - 1]))) {
@@ -685,7 +686,7 @@ function collectScriptEvents(text: string, start: number, end: number, events: C
 				const quoteOffset = i + call[0].length;
 				const quote = text[quoteOffset];
 				if (quote === '"' || quote === "'") {
-					const afterString = skipScriptString(text, quoteOffset, end);
+					const afterString = skipString(text, quoteOffset);
 					const closeQuote = afterString - 1;
 					if (text[closeQuote] === quote) {
 						const nameStart = quoteOffset + 1;
@@ -736,14 +737,14 @@ function hasTopLevelRequiredTrue(text: string, openBrace: number): boolean {
 	let depth = 0;
 	let i = openBrace + 1;
 	while (i < end) {
-		const commentEnd = skipScriptComment(text, i, end);
+		const commentEnd = skipComment(text, i);
 		if (commentEnd > i) {
 			i = commentEnd;
 			continue;
 		}
 		const c = text[i];
 		if (c === '"' || c === "'" || c === '`') {
-			i = skipScriptString(text, i, end);
+			i = skipString(text, i);
 			continue;
 		}
 		if (c === '{' || c === '[' || c === '(') {
@@ -780,65 +781,6 @@ function hasTopLevelRequiredTrue(text: string, openBrace: number): boolean {
 		i++;
 	}
 	return false;
-}
-
-function findMatchingBrace(text: string, openBrace: number): number {
-	let depth = 0;
-	for (let i = openBrace; i < text.length; i++) {
-		const commentEnd = skipScriptComment(text, i, text.length);
-		if (commentEnd > i) {
-			i = commentEnd - 1;
-			continue;
-		}
-		const c = text[i];
-		if (c === '"' || c === "'" || c === '`') {
-			i = skipScriptString(text, i, text.length) - 1;
-			continue;
-		}
-		if (c === '{') {
-			depth++;
-		} else if (c === '}') {
-			depth--;
-			if (depth === 0) {
-				return i;
-			}
-		}
-	}
-	return -1;
-}
-
-/** 返回注释结束偏移；不是注释时返回原偏移 */
-function skipScriptComment(text: string, index: number, end: number): number {
-	if (text[index] === '/' && text[index + 1] === '/') {
-		const newline = text.indexOf('\n', index + 2);
-		return newline < 0 || newline >= end ? end : newline + 1;
-	}
-	if (text[index] === '/' && text[index + 1] === '*') {
-		const close = text.indexOf('*/', index + 2);
-		return close < 0 || close + 2 > end ? end : close + 2;
-	}
-	return index;
-}
-
-/** 返回字符串结束后的偏移；支持转义，模板字符串按整体跳过 */
-function skipScriptString(text: string, start: number, end: number): number {
-	const quote = text[start];
-	let i = start + 1;
-	while (i < end) {
-		const c = text[i];
-		if (c === '\\') {
-			i += 2;
-			continue;
-		}
-		if (c === quote) {
-			return i + 1;
-		}
-		if (quote !== '`' && (c === '\n' || c === '\r')) {
-			return i;
-		}
-		i++;
-	}
-	return end;
 }
 
 function getAttributeValue(attributes: string, name: string): string | undefined {

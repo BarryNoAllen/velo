@@ -4,7 +4,11 @@
 	"scopeName": "source.quickapp",
 	"patterns": [
 		{ "include": "#template" },
+		{ "include": "#style-scss" },
+		{ "include": "#style-less" },
+		{ "include": "#style-sass" },
 		{ "include": "#style" },
+		{ "include": "#script-ts" },
 		{ "include": "#script" }
 	],
 	"repository": {
@@ -12,34 +16,117 @@
 			"begin": "(<)(template)(\\s[^>]*)?(>)",
 			"end": "(</)(template)(\\s*)(>)",
 			"beginCaptures": {
-				"2": { "name": "entity.name.tag.quickapp" }
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
 			},
 			"endCaptures": {
-				"2": { "name": "entity.name.tag.quickapp" }
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
 			},
 			"contentName": "text.html.basic",
 			"patterns": [{ "include": "text.html.basic" }]
+		},
+		"style-scss": {
+			"begin": "(<)(style)((?=[^>]*\\blang\\s*=\\s*[\"']scss[\"'])[^>]*)(>)",
+			"end": "(</)(style)(\\s*)(>)",
+			"beginCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"endCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"contentName": "source.css.scss",
+			"patterns": [{ "include": "source.css.scss" }]
+		},
+		"style-less": {
+			"begin": "(<)(style)((?=[^>]*\\blang\\s*=\\s*[\"']less[\"'])[^>]*)(>)",
+			"end": "(</)(style)(\\s*)(>)",
+			"beginCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"endCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"contentName": "source.css.less",
+			"patterns": [{ "include": "source.css.less" }]
+		},
+		"style-sass": {
+			"begin": "(<)(style)((?=[^>]*\\blang\\s*=\\s*[\"']sass[\"'])[^>]*)(>)",
+			"end": "(</)(style)(\\s*)(>)",
+			"beginCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"endCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"contentName": "source.sass",
+			"patterns": [{ "include": "source.sass" }]
 		},
 		"style": {
 			"begin": "(<)(style)(\\s[^>]*)?(>)",
 			"end": "(</)(style)(\\s*)(>)",
 			"beginCaptures": {
-				"2": { "name": "entity.name.tag.quickapp" }
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
 			},
 			"endCaptures": {
-				"2": { "name": "entity.name.tag.quickapp" }
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
 			},
 			"contentName": "source.css",
 			"patterns": [{ "include": "source.css" }]
+		},
+		"script-ts": {
+			"begin": "(<)(script)((?=[^>]*\\blang\\s*=\\s*[\"'](?:ts|typescript)[\"'])[^>]*)(>)",
+			"end": "(</)(script)(\\s*)(>)",
+			"beginCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"endCaptures": {
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
+			},
+			"contentName": "source.ts",
+			"patterns": [{ "include": "source.ts" }]
 		},
 		"script": {
 			"begin": "(<)(script)(\\s[^>]*)?(>)",
 			"end": "(</)(script)(\\s*)(>)",
 			"beginCaptures": {
-				"2": { "name": "entity.name.tag.quickapp" }
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"3": { "name": "meta.tag.attributes.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
 			},
 			"endCaptures": {
-				"2": { "name": "entity.name.tag.quickapp" }
+				"1": { "name": "punctuation.definition.tag.begin.quickapp" },
+				"2": { "name": "entity.name.tag.quickapp" },
+				"4": { "name": "punctuation.definition.tag.end.quickapp" }
 			},
 			"contentName": "source.js",
 			"patterns": [{ "include": "source.js" }]

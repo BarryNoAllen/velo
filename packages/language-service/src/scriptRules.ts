@@ -3,11 +3,21 @@ import { isDiagnosticEnabled } from './config';
 import type { CodeAction, Diagnostic } from 'vscode-languageserver-types';
 import { CodeActionKind, DiagnosticSeverity } from 'vscode-languageserver-types';
 import { URI } from 'vscode-uri';
-import { findMatching, skipString, splitEntries } from './propsDiagnostic';
+import { findMatching, skipComment, skipString } from './scan';
+import { splitEntries } from './propsDiagnostic';
 import { elementMethods } from './scriptApi';
 import { collectDynamicThisMembers } from './scriptTypes';
-import { APP_APIS, APP_LIFECYCLE_METHODS, INSTANCE_APIS, LIFECYCLE_METHODS, PAGE_APIS } from './scriptData';
+import { APP_APIS, PAGE_APIS } from './scriptData';
+import { getInstanceApis, getLifecycleMethods } from './customData';
 import { extractComponentFields } from './templateExpression';
+
+/** 动态挂载到 this 上的非响应式属性统一前缀（如 this.qa_timer） */
+export const DYNAMIC_THIS_PREFIX = 'qa_';
+
+/** 是否以约定的动态属性前缀命名 */
+export function isDynamicThisMember(name: string): boolean {
+	return name.startsWith(DYNAMIC_THIS_PREFIX);
+}
 
 /** Node 内置模块，快应用环境不允许引用 */
 const NODE_BUILTINS = new Set([
@@ -115,7 +125,7 @@ export function createScriptRulesPlugin(): LanguageServicePlugin {
 						diagnostics
 					);
 					validateMissingCommas(document, text, diagnostics);
-					validateThisMembers(document, text, rootText, diagnostics);
+					validateThisMembers(document, text, rootText, diagnostics, document.languageId === 'typescript');
 					validateWatch(document, text, rootText, diagnostics);
 					return diagnostics.length ? diagnostics : undefined;
 				},
@@ -158,7 +168,8 @@ function validateModelSections(
 				document,
 				data.keyStart,
 				data.keyStart + 4,
-				"'data' cannot be used together with public/protected/private."
+				"'data' cannot be used together with public/protected/private.",
+				DiagnosticSeverity.Error
 			)
 		);
 	}
@@ -324,18 +335,19 @@ function diagnostic(
 	document: { positionAt(offset: number): { line: number; character: number } },
 	start: number,
 	end: number,
-	message: string
+	message: string,
+	severity: DiagnosticSeverity = DiagnosticSeverity.Warning
 ): Diagnostic {
 	return {
 		range: { start: document.positionAt(start), end: document.positionAt(end) },
 		message,
-		severity: DiagnosticSeverity.Warning,
+		severity,
 		source: 'velo-quickapp',
 	};
 }
 
-/** 需要检查成员重复与逗号的区块 */
-const OBJECT_SECTIONS = new Set([...MODEL_SECTIONS, 'methods']);
+/** 需要检查成员重复与逗号的区块（快应用没有 methods 区块，方法直接写在顶层） */
+const OBJECT_SECTIONS = new Set(MODEL_SECTIONS);
 
 interface ScannedMember {
 	name: string;
@@ -361,10 +373,9 @@ interface ScannedObject {
 	gaps: CommaGap[];
 }
 
-/** 组件选项白名单（不含生命周期，生命周期按 page / app 区分） */
+/** 组件选项白名单（不含生命周期，生命周期按 page / app 区分；方法直接写在顶层，无需额外选项） */
 const COMPONENT_OPTIONS = new Set([
 	...MODEL_SECTIONS,
-	'methods',
 	'directives',
 	'filters',
 	'externalClasses',
@@ -382,7 +393,7 @@ function validateComponentOptions(
 		return;
 	}
 	const isApp = !!rootUri && /app\.ux$/i.test(rootUri.fsPath);
-	const lifecycle = isApp ? APP_LIFECYCLE_METHODS : LIFECYCLE_METHODS;
+	const lifecycle = getLifecycleMethods(isApp);
 	const known = new Set([...COMPONENT_OPTIONS, ...lifecycle.map(item => item.name)]);
 	for (const member of root.members) {
 		if (!member.name || known.has(member.name)) {
@@ -412,7 +423,7 @@ function isFunctionValue(value: string): boolean {
 	return /^(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(value);
 }
 
-/** 禁止在组件选项中重复声明状态区块与方法区块 */
+/** 禁止在组件选项中重复声明同名成员（生命周期、状态区块与顶层方法） */
 function validateDuplicateSections(
 	document: { positionAt(offset: number): { line: number; character: number } },
 	text: string,
@@ -424,7 +435,7 @@ function validateDuplicateSections(
 	}
 	const counts = new Map<string, number>();
 	for (const member of root.members) {
-		if (!OBJECT_SECTIONS.has(member.name)) {
+		if (!member.name) {
 			continue;
 		}
 		const count = (counts.get(member.name) ?? 0) + 1;
@@ -547,7 +558,8 @@ function validateThisMembers(
 	document: { positionAt(offset: number): { line: number; character: number } },
 	text: string,
 	rootText: string | undefined,
-	diagnostics: Diagnostic[]
+	diagnostics: Diagnostic[],
+	lenientDynamic: boolean
 ) {
 	if (!rootText) {
 		return;
@@ -557,9 +569,9 @@ function validateThisMembers(
 		return;
 	}
 	const fields = new Set(extractComponentFields(rootText).map(field => field.name));
-	// `this.xxx = ...` 动态挂载的成员视为已知，避免后续读取误报
-	const dynamic = collectDynamicThisMembers(text);
-	const instance = new Set(INSTANCE_APIS.map(item => item.name));
+	// TypeScript 模式暂时沿用宽松策略：赋值过的成员视为已声明（后续由注入类型约束）
+	const dynamic = lenientDynamic ? collectDynamicThisMembers(text) : new Set<string>();
+	const instance = new Set(getInstanceApis().map(item => item.name));
 	const page = new Set(PAGE_APIS.map(item => item.name));
 	const app = new Set(APP_APIS.map(item => item.name));
 	const mask = codeMask(text);
@@ -617,8 +629,8 @@ function validateThisMembers(
 			!inComponent(index) ||
 			instance.has(name) ||
 			fields.has(name) ||
-			dynamic.has(name) ||
-			isAssignmentTarget(text, offset + name.length)
+			isDynamicThisMember(name) ||
+			(lenientDynamic && (dynamic.has(name) || isAssignmentTarget(text, offset + name.length)))
 		) {
 			continue;
 		}
@@ -695,7 +707,7 @@ function isAssignmentTarget(text: string, end: number): boolean {
 	return (char === '+' && text[i + 1] === '+') || (char === '-' && text[i + 1] === '-');
 }
 
-/** 未定义 `this` 成员的快速修复：按调用形态补到 data 或 methods */
+/** 未定义 `this` 成员的快速修复：按调用形态补到 data 或组件顶层方法 */
 function undefinedMemberActions(
 	document: {
 		uri: string;
@@ -743,7 +755,7 @@ function undefinedMemberActions(
 		}
 		const position = document.positionAt(inserted.offset);
 		actions.push({
-			title: isMethod ? `Declare method '${name}' in 'methods'` : `Declare '${name}' in 'data'`,
+			title: isMethod ? `Declare method '${name}'` : `Declare '${name}' in 'data'`,
 			kind: CodeActionKind.QuickFix,
 			diagnostics: [item],
 			edit: {
@@ -757,14 +769,29 @@ function undefinedMemberActions(
 	return actions.length ? actions : undefined;
 }
 
-/** 计算向数据 / 方法区块插入成员的编辑 */
+/** 计算向数据区块 / 组件顶层插入成员的编辑（快应用方法直接写在顶层） */
 function insertMember(
 	text: string,
 	section: 'data' | 'methods',
 	name: string,
 	isMethod: boolean
 ): { offset: number; text: string } | undefined {
-	const member = isMethod ? `${name}() {}` : `${name}: undefined`;
+	if (isMethod) {
+		const root = componentObject(text);
+		if (!root) {
+			return undefined;
+		}
+		if (!root.members.length) {
+			return { offset: root.open + 1, text: `\n  ${name}() {}\n` };
+		}
+		let before = root.close - 1;
+		while (before > root.open && /\s/.test(text[before])) {
+			before--;
+		}
+		const separator = text[before] === ',' ? '' : ',';
+		return { offset: root.close, text: `${separator}\n  ${name}() {}\n` };
+	}
+	const member = `${name}: undefined`;
 	const found = findSection(text, section);
 	if (found) {
 		if (!found.isObject) {
@@ -1024,18 +1051,6 @@ function skipTrivia(text: string, start: number): number {
 		break;
 	}
 	return i;
-}
-
-function skipComment(text: string, start: number): number {
-	if (text[start] === '/' && text[start + 1] === '/') {
-		const lineEnd = text.indexOf('\n', start);
-		return lineEnd < 0 ? text.length : lineEnd;
-	}
-	if (text[start] === '/' && text[start + 1] === '*') {
-		const end = text.indexOf('*/', start + 2);
-		return end < 0 ? text.length : end + 2;
-	}
-	return -1;
 }
 
 /** 标记字符串与注释区间，避免在它们内部做成员检查 */

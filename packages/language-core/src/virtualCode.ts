@@ -31,12 +31,14 @@ export class UxVirtualCode implements VirtualCode {
 		const length = text.length;
 
 		if (length > 0) {
-			// 根虚拟代码与源文件一一对应，供结构类特性（如折叠、格式化）使用
+			// 根虚拟代码与源文件一一对应，供结构类特性（如折叠、格式化）使用；
+			// verification 用于让插件能在根文档上产出诊断（如 `<style>` 起始标签检查），
+			// completion 用于 `<style>` / `<script>` 起始标签的属性补全
 			this.mappings.push({
 				sourceOffsets: [0],
 				generatedOffsets: [0],
 				lengths: [length],
-				data: {},
+				data: { verification: true, completion: true },
 			});
 		}
 
@@ -120,8 +122,20 @@ function getBlockLanguage(block: UxBlock): { languageId: string; extension: stri
 	switch (block.tag) {
 		case 'template':
 			return { languageId: 'html', extension: 'template' };
-		case 'style':
+		case 'style': {
+			// 样式区块支持 less / scss / sass / stylus 预处理器
+			const lang = block.lang?.toLowerCase();
+			if (lang === 'less') {
+				return { languageId: 'less', extension: 'style' };
+			}
+			if (lang === 'scss' || lang === 'sass') {
+				return { languageId: lang, extension: 'style' };
+			}
+			if (lang === 'styl' || lang === 'stylus') {
+				return { languageId: 'stylus', extension: 'style' };
+			}
 			return { languageId: 'css', extension: 'style' };
+		}
 		case 'script': {
 			const lang = block.lang?.toLowerCase();
 			if (lang === 'ts' || lang === 'typescript') {

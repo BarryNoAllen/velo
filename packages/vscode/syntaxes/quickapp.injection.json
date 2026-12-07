@@ -1,0 +1,24 @@
+{
+	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+	"name": "Quick App Injection",
+	"scopeName": "quickapp.injection",
+	"injectionSelector": "L:source.quickapp",
+	"patterns": [
+		{
+			"match": "(\\b(?:lang|scoped|module))(?=\\s*=)",
+			"captures": {
+				"1": { "name": "entity.other.attribute-name.quickapp" }
+			}
+		},
+		{
+			"match": "(\\blang)(\\s*)(=)(\\s*)([\"'])([^\"']*)(\\5)",
+			"captures": {
+				"1": { "name": "entity.other.attribute-name.quickapp" },
+				"3": { "name": "keyword.operator.assignment.quickapp" },
+				"5": { "name": "punctuation.definition.string.begin.quickapp" },
+				"6": { "name": "string.quoted.quickapp" },
+				"7": { "name": "punctuation.definition.string.end.quickapp" }
+			}
+		}
+	]
+}

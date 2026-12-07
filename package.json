@@ -7,7 +7,7 @@
 		"build": "pnpm -r run build",
 		"watch": "pnpm -r --parallel run watch",
 		"typecheck": "pnpm -r run typecheck",
-		"test": "pnpm build && pnpm --filter velo-vscode test:lsp"
+		"test": "pnpm build && pnpm --filter velo-vscode test:lsp && pnpm --filter velo-vscode test:route && pnpm --filter velo-vscode test:features"
 	},
 	"devDependencies": {
 		"@types/node": "^22.10.0",

@@ -14,7 +14,6 @@ const SECTION_KINDS: Record<string, SymbolKind> = {
 	private: SymbolKind.Object,
 	props: SymbolKind.Object,
 	computed: SymbolKind.Object,
-	methods: SymbolKind.Object,
 };
 
 /**
@@ -115,7 +114,8 @@ function arrayItemSymbols(
 	for (const entry of splitEntries(text, open, close)) {
 		const raw = text.slice(entry.valueStart, entry.valueEnd);
 		const literal = /^\s*(['"`])([\s\S]*)\1\s*$/.exec(raw);
-		if (!literal) {
+		// 空字符串项（如 externalClasses: ['']）不能作为符号名，否则客户端会报 name must not be falsy
+		if (!literal || !literal[2]) {
 			continue;
 		}
 		const range = {

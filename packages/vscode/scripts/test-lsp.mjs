@@ -146,6 +146,7 @@ class LspClient {
 					completion: { completionItem: { snippetSupport: true } },
 					hover: { contentFormat: ['markdown', 'plaintext'] },
 					definition: { linkSupport: true },
+					formatting: {},
 				},
 			},
 			initializationOptions: { typescript: { tsdk } },
@@ -159,6 +160,11 @@ class LspClient {
 			method: 'textDocument/didOpen',
 			params: { textDocument: { uri, languageId: 'quickapp', version: 1, text: documents.get(uri) } },
 		});
+	}
+
+	/** 发送无需响应的通知 */
+	notify(method, params) {
+		this.send({ method, params });
 	}
 
 	/** 更新 workspace/configuration 返回值并通知服务端配置变化 */
@@ -179,6 +185,25 @@ class LspClient {
 	async diagnostics(uri) {
 		const result = await this.request('textDocument/diagnostic', { textDocument: { uri } });
 		return result?.items ?? [];
+	}
+
+	async hover(uri, marker, delta = 0) {
+		return this.request('textDocument/hover', {
+			textDocument: { uri },
+			position: positionAt(uri, marker, delta),
+		});
+	}
+
+	async inlayHints(uri) {
+		const text = documents.get(uri) ?? '';
+		const lines = text.split('\n');
+		return this.request('textDocument/inlayHint', {
+			textDocument: { uri },
+			range: {
+				start: { line: 0, character: 0 },
+				end: { line: lines.length, character: 0 },
+			},
+		});
 	}
 
 	async dispose() {
@@ -226,10 +251,8 @@ const childText = [
 	'  },',
 	'  public: { childValue: "" },',
 	'  protected: { childProtected: "" },',
-	'  methods: {',
-	'    focusChild() {},',
-	'    send() { this.$emit("changed", { value: 1 }); }',
-	'  }',
+	'  focusChild() {},',
+	'  send() { this.$emit("changed", { value: 1 }); }',
 	'};',
 	'</script>',
 ].join('\n');
@@ -261,6 +284,11 @@ const pageText = [
 	'      <div slot="{{ slotName }}"></div>',
 	'      <div><text slot="nestedUnknown"></text></div>',
 	'    </child-card>',
+	'    <div forcedark="qq"></div>',
+	'    <div forcedark="false"></div>',
+	'    <div forcedark=""></div>',
+	'    <div overflow=""></div>',
+	'    <div overflow="f"></div>',
 	'  </div>',
 	'</template>',
 	'<script>',
@@ -279,6 +307,7 @@ const pageText = [
 	"    this.$element('/*ELEMENT_ID*/');",
 	'    this.$element("native1")./*NATIVE_MEMBER*/',
 	'    this.$element("custom1")./*CUSTOM_ELEMENT_MEMBER*/',
+	'    this.$el/*ELEMENT_API*/',
 	"    this.$child('/*CHILD_ID*/');",
 	'    this.$child("custom1")./*CHILD_MEMBER*/',
 	'    router./*ROUTER_MEMBER*/',
@@ -291,11 +320,21 @@ const pageText = [
 	'</script>',
 ].join('\n');
 const pageUri = fixture('pages/page.ux', pageText);
+// data 与 public/protected/private 同时存在会直接导致编译失败
+const dataConflictUri = fixture('data-conflict.ux', [
+	'<script>',
+	'export default {',
+	'  data: {},',
+	'  private: { dat: "" }',
+	'};',
+	'</script>',
+].join('\n'));
 const sectionsUri = fixture('sections.ux', [
 	'<template><div></div></template>',
 	'<script>',
 	'export default {',
 	'  com/*COMPUTED*/',
+	'  /*SECTION*/',
 	'  onSh/*LIFECYCLE*/',
 	'};',
 	'</script>',
@@ -315,6 +354,7 @@ const expressionsUri = fixture('expressions.ux', [
 	'    <text>{{ users.slice(0)[0].name }}</text>',
 	'    <text>{{ user.missingMember }}</text>',
 	'    <text>{{ dynamicValue.anyMember }}</text>',
+	'    <text>{{ tex1t }}</text>',
 	'  </div>',
 	'</template>',
 	'<script>',
@@ -328,14 +368,29 @@ const expressionsUri = fixture('expressions.ux', [
 	'  computed: {',
 	'    userFromComputed() { return { label: "ok" }; }',
 	'  },',
-	'  methods: {',
-	'    getUser() { return { name: "Method", score: 1 }; }',
-	'  }',
+	'  getUser() { return { name: "Method", score: 1 }; }',
 	'};',
 	'</script>',
 ].join('\n'));
-const stylesUri = fixture('styles.ux', [
+// for 指令里的表达式补全：输入 li 应提示 script 中的 list 字段
+const forAttrUri = fixture('for-attr.ux', [
 	'<template>',
+	'  <div for="{{li}}"></div>',
+	'  <text>{{</text>',
+	'</template>',
+	'<script>',
+	'export default {',
+	'  data: { dataField: "" },',
+	'  public: { publicField: "" },',
+	'  private: { list: [] },',
+	'  computed: { computedField() { return 1; } },',
+	'  methodField() {},',
+	'  onShow() {}',
+	'};',
+	'</script>',
+].join('\n'));
+
+const stylesUri = fixture('styles.ux', [	'<template>',
 	'  <div>',
 	'    <list class="list"></list>',
 	'    <text class="label">Label</text>',
@@ -348,6 +403,80 @@ const stylesUri = fixture('styles.ux', [
 	'.unmatched { /*COMMON_PROPERTY*/ }',
 	'</style>',
 ].join('\n'));
+
+// 预处理器变量 hover 探针：scss `$var` 与 less `@var`
+const scssVarsUri = fixture('scss-vars.ux', [
+	'<template>',
+	'  <div class="box"></div>',
+	'</template>',
+	'<style lang="scss">',
+	'$base: 10px;',
+	'$double: $base * 2;',
+	'.box {',
+	'  width: $double;',
+	'}',
+	'</style>',
+].join('\n'));
+const lessVarsUri = fixture('less-vars.ux', [
+	'<template>',
+	'  <div class="box"></div>',
+	'</template>',
+	'<style lang="less">',
+	'@base: 8px;',
+	'@size: @base + 2px;',
+	'.box {',
+	'  height: @size;',
+	'}',
+	'</style>',
+].join('\n'));
+
+// 变量值与导入文件的 Inlay Hint 探针
+fixture('style-vars.scss', ['$brand: #123456;', '$factor: 0.5;'].join('\n'));
+const styleHintsUri = fixture('style-hints.ux', [
+	'<template>',
+	'  <div class="box"></div>',
+	'</template>',
+	'<style lang="scss">',
+	'@import "./style-vars.scss";',
+	'$base: 10px;',
+	'.box {',
+	'  width: $base * 2;',
+	'  color: $brand;',
+	'  height: $factor * 100px;',
+	'}',
+	'</style>',
+].join('\n'));
+
+// 嵌套选择器补全探针：只提示父选择器对应的子节点
+const nestedScopeUri = fixture('nested-scope.ux', [
+	'<template>',
+	'  <div class="list">',
+	'    <text class="item">A</text>',
+	'    <text class="item-label">B</text>',
+	'  </div>',
+	'  <div class="panel">',
+	'    <text class="panel-title">C</text>',
+	'  </div>',
+	'</template>',
+	'<style lang="scss">',
+	'.list {',
+	'  ./*SCOPE*/',
+	'}',
+	'</style>',
+].join('\n'));
+
+// 模板 id 属性补全探针：读取 <style> 中的 #id
+const styleIdUri = fixture('style-id.ux', [
+	'<template>',
+	'  <div id="">',
+	'    <text class="label">T</text>',
+	'  </div>',
+	'</template>',
+	'<style>',
+	'#rootId { width: 100px; }',
+	'.label { color: red; }',
+	'</style>',
+].join('\n'));
 // script 侧诊断探针：重复声明、缺失逗号与未定义成员访问
 const probeUri = fixture('probe.ux', [
 	'<template><div><text id="native1"></text></div></template>',
@@ -356,19 +485,19 @@ const probeUri = fixture('probe.ux', [
 	'  data: { title: "x", user: { name: "" } },',
 	'  data: { dup: 1 },',
 	'  props: ["label"],',
-	'  methods: {',
-	'    foo() {},',
-	'    foo() {},',
-	'    bar() {',
-	'      this.notDefinedField;',
-	'      this.notDefinedMethod();',
-	'      this.title;',
-	'      this.foo();',
-	'      this.$element("native1").notExistMethod();',
-	'      this.$page.notExist();',
-	'    }',
-	'    baz() {}',
+	'  onShow() {},',
+	'  onShow() {},',
+	'  foo() {},',
+	'  foo() {},',
+	'  bar() {',
+	'    this.notDefinedField;',
+	'    this.notDefinedMethod();',
+	'    this.title;',
+	'    this.foo();',
+	'    this.$element("native1").notExistMethod();',
+	'    this.$page.notExist();',
 	'  }',
+	'  baz() {}',
 	'};',
 	'</script>',
 ].join('\n'));
@@ -388,9 +517,7 @@ const eventsUri = fixture('events.ux', [
 	'<script>',
 	'export default {',
 	'  onReadyHandler() {},',
-	'  methods: {',
-	'    knownHandler() {}',
-	'  }',
+	'  knownHandler() {}',
 	'};',
 	'</script>',
 ].join('\n'));
@@ -434,18 +561,17 @@ const lowPriorityUri = fixture('low-priority.ux', [
 	"import bad from '@system.foo';",
 	'export default {',
 	'  datas: {},',
+	'  methods: {},',
 	'  data: { count: 0, label: "" },',
 	'  onReady() {',
 	'    this.$element("native1").getBoundingClientRect();',
 	'  },',
-	'  methods: {',
-	'    onFoo() {},',
-	'    run() {',
-	'      router.navigateTo({});',
-	'      router.push({});',
-	'      this.count = 1;',
-	'      this.run();',
-	'    }',
+	'  onFoo() {},',
+	'  run() {',
+	'    router.navigateTo({});',
+	'    router.push({});',
+	'    this.count = 1;',
+	'    this.run();',
 	'  }',
 	'};',
 	'</script>',
@@ -464,6 +590,37 @@ const classStaticUri = fixture('class-static.ux', [
 	'.unused { height: 10px; }',
 	'</style>',
 ].join('\n'));
+
+// 模板 class hover：整体展示所有静态 class 的样式，单个 class 只展示自身
+const classMultiUri = fixture('class-multi.ux', [
+	'<template>',
+	'  <div class="box label">T</div>',
+	'</template>',
+	'<style>',
+	'.box { width: 100px; }',
+	'.label { color: red; }',
+	'</style>',
+].join('\n'));
+
+// 资源路径：`/` 开头相对项目 src 目录，模板属性与 CSS url() 共用同一套解析
+const resourceProjectUri = fixture('resource-project/src/pages/index.ux', [
+	'<template>',
+	'  <image src="/"></image>',
+	'  <image src="/images/"></image>',
+	'  <lottie source="/anim/"></lottie>',
+	'  <image src="/images/missing.png"></image>',
+	'  <image src="../shared/logo.png"></image>',
+	'</template>',
+	'<style>',
+	'.bg { background-image: url(/images/); }',
+	'.logo { background-image: url(/images/a.png); }',
+	'.missing { background-image: url(/images/missing-bg.png); }',
+	'</style>',
+].join('\n'));
+fixture('resource-project/src/images/a.png', '');
+fixture('resource-project/src/images/b.jpg', '');
+fixture('resource-project/src/anim/loader.json', '{}');
+fixture('resource-project/src/shared/logo.png', '');
 
 // class / 样式选择器一致性探针：未知类名与导入组件
 const classUnknownUri = fixture('class-unknown.ux', [
@@ -530,7 +687,74 @@ const cssDiagnosticUri = fixture('css-diagnostic.ux', [
 	'</style>',
 ].join('\n'));
 
-// JS 相对导入跳转探针
+// SCSS 嵌套与组件私有样式探针
+const scssStyleCheckUri = fixture('scss-style-check.ux', [
+	'<template>',
+	'  <div class="ad-native-root">',
+	'    <text class="title">T</text>',
+	'    <div class="btn"></div>',
+	'  </div>',
+	'</template>',
+	'<style lang="scss">',
+	'.ad-native-root {',
+	'  padding: 20px;',
+	'  .btn {',
+	'    width: 100%;',
+	'    aa: cc;',
+	'  }',
+	'}',
+	'div { lines: 2; }',
+	'text { lines: 2; }',
+	'</style>',
+].join('\n'));
+
+// 内联样式诊断探针：未知属性、非法枚举值、组件私有样式归属
+const inlineStyleCheckUri = fixture('inline-style-check.ux', [
+	'<template>',
+	'  <div style="aa: cc; flex-direction: sideways; lines: 2;"></div>',
+	'  <text style="lines: 2;"></text>',
+	'  <div style="{{ styleValue }}"></div>',
+	'</template>',
+].join('\n'));
+
+// 未声明预处理器的嵌套样式 / scoped 属性探针
+const nestedStyleUri = fixture('nested-style.ux', [
+	'<template>',
+	'  <div class="ad-native-root"></div>',
+	'</template>',
+	'<style>',
+	'.ad-native-root {',
+	'  padding: 20px;',
+	'  .btn { width: 100%; }',
+	'}',
+	'</style>',
+].join('\n'));
+const nestedScssUri = fixture('nested-scss.ux', [
+	'<template>',
+	'  <div class="ad-native-root"></div>',
+	'</template>',
+	'<style lang="scss">',
+	'.ad-native-root {',
+	'  .btn { width: 100%; }',
+	'}',
+	'</style>',
+].join('\n'));
+const scopedStyleUri = fixture('scoped-style.ux', [
+	'<template>',
+	'  <div class="ad-native-root"></div>',
+	'</template>',
+	'<style scoped>',
+	'.ad-native-root { padding: 20px; }',
+	'</style>',
+].join('\n'));
+// <style> / <script> 起始标签的 lang 属性与取值补全
+const blockLangUri = fixture('block-lang.ux', [
+	'<template><div></div></template>',
+	'<style lan></style>',
+	'<script lan></script>',
+	'<style lang="sc"></style>',
+	'<script lang="t"></script>',
+].join('\n'));
 fixture('helper.js', [
 	'export function helper() {',
 	'  return 1;',
@@ -547,22 +771,60 @@ const jsImportUri = fixture('js-import.ux', [
 	'</script>',
 ].join('\n'));
 
+// 导入语句与本地脚本补全探针
+const localImportUri = fixture('local-project/src/pages/imports.ux', [
+	'<script>',
+	'import',
+	'import f',
+	'import f ',
+	'import fetch from ',
+	'import router from',
+	"import fetch from '@f'",
+	"import x from '../utils/",
+	"import y from '@system.router';",
+	'export default {};',
+	'</script>',
+].join('\n'));
+fixture('local-project/src/pages/utils/format.js', [
+	'export function format(value) { return String(value); }',
+	'export const pad = value => value;',
+	'export default function formatAll() {}',
+].join('\n'));
+fixture('local-project/src/utils/helper.js', [
+	'export function formatDate(value) { return value; }',
+].join('\n'));
+
+const lintUri = fixture('script-lint.ux', [
+	'<template>',
+	'  <div></div>',
+	'</template>',
+	'<script>',
+	"import { a, b } from './utils.js';",
+	"import unusedDefault from './default.js';",
+	'export default {',
+	'  onInit() {',
+	'    a();',
+	'    c();',
+	'  },',
+	'};',
+	'</script>',
+].join('\n'));
+
 // 类型推断与动态 this 探针（JavaScript）
 const jsTypesUri = fixture('js-types.ux', [
 	'<script>',
 	'export default {',
 	'  data: { count: 0, label: "" },',
 	'  props: { title: { type: String } },',
-	'  methods: {',
-	'    run() {',
-	'      this.count = "text";',
-	'      this.label = 1;',
-	'      this.title = 2;',
-	'      this.cache = 1;',
-	'      this.cache = "one";',
-	'      this.cache;',
-	'      this.count = 3;',
-	'    }',
+	'  run() {',
+	'    this.count = "text";',
+	'    this.label = 1;',
+	'    this.title = 2;',
+	'    this.qa_cache = 1;',
+	'    this.qa_cache = "one";',
+	'    this.qa_cache;',
+	'    this.plain = 1;',
+	'    this.count = 3;',
 	'  }',
 	'};',
 	'</script>',
@@ -573,12 +835,10 @@ const typedUri = fixture('typed.ux', [
 	'<script lang="ts">',
 	'export default {',
 	'  data: { a: "aaa" },',
-	'  methods: {',
-	'    foo() {',
-	'      this.a = 1;',
-	'      this.cache = "x";',
-	'      this.cache;',
-	'    }',
+	'  foo() {',
+	'    this.a = 1;',
+	'    this.cache = "x";',
+	'    this.cache;',
 	'  }',
 	'};',
 	'</script>',
@@ -589,14 +849,12 @@ const watchUri = fixture('watch.ux', [
 	'<script>',
 	'export default {',
 	'  data: { a: 1 },',
-	'  methods: {',
-	'    handler() {},',
-	'    run() {',
-	"      this.$watch('a', 'handler');",
-	"      this.$watch('missing', 'handler');",
-	"      this.$watch('a', 'missingHandler');",
-	"      this.$watch('a', 'notDefined');",
-	'    }',
+	'  handler() {},',
+	'  run() {',
+	"    this.$watch('a', 'handler');",
+	"    this.$watch('missing', 'handler');",
+	"    this.$watch('a', 'missingHandler');",
+	"    this.$watch('a', 'notDefined');",
 	'  }',
 	'};',
 	'</script>',
@@ -606,11 +864,9 @@ const watchUri = fixture('watch.ux', [
 const signatureUri = fixture('signature.ux', [
 	'<script>',
 	'export default {',
-	'  methods: {',
-	'    greet(name, count) {},',
-	'    run() {',
-	'      this.greet("a", /*SIGNATURE*/);',
-	'    }',
+	'  greet(name, count) {},',
+	'  run() {',
+	'    this.greet("a", /*SIGNATURE*/);',
 	'  }',
 	'};',
 	'</script>',
@@ -621,40 +877,149 @@ const configUri = fixture('config.ux', [
 	'<script>',
 	'export default {',
 	'  data: { a: 1 },',
-	'  methods: {',
-	'    handler() {},',
-	'    run() {',
-	"      this.$watch('missing', 'handler');",
-	'    }',
+	'  handler() {},',
+	'  run() {',
+	"    this.$watch('missing', 'handler');",
 	'  }',
 	'};',
 	'</script>',
+].join('\n'));
+
+// 厂商私有扩展数据探针：组件属性值、私有样式、方法、生命周期与实例 API
+const vendorUri = fixture('vendor.ux', [
+	'<template>',
+	'  <div>',
+	'    <vendor-chip id="chip" level=""></vendor-chip>',
+	'    <vendor-chip id="chip2" style=""></vendor-chip>',
+	'  </div>',
+	'</template>',
+	'<script>',
+	'export default {',
+	'  onVendor/*VENDOR_LIFECYCLE*/',
+	'  run() {',
+	'    this.$element("chip")./*VENDOR_METHOD*/',
+	'    this.$v/*VENDOR_API*/',
+	'  }',
+	'};',
+	'</script>',
+].join('\n'));
+// 不完整的标签名，用于验证厂商组件标签补全
+const vendorTagUri = fixture('vendor-tag.ux', [
+	'<template>',
+	'  <div>',
+	'    <vendo',
+	'  </div>',
+	'</template>',
+].join('\n'));
+// 未知厂商标签应提示已加载的组件名
+const vendorMissingUri = fixture('vendor-missing.ux', [
+	'<template>',
+	'  <vendor-missing></vendor-missing>',
+	'</template>',
+].join('\n'));
+// 声明厂商生命周期后不应出现未知组件选项诊断
+const vendorDiagnosticUri = fixture('vendor-diagnostic.ux', [
+	'<script>',
+	'export default {',
+	'  onVendorReady() {},',
+	'}',
+	'</script>',
+].join('\n'));
+// 热更新新增公共属性后应参与属性校验
+const vendorHotUri = fixture('vendor-hot.ux', [
+	'<template>',
+	'  <div vendor-mode="dark">',
+	'    <vendor-chip level="low"></vendor-chip>',
+	'  </div>',
+	'</template>',
+].join('\n'));
+// 内置组件属性 hover
+const attributeHoverUri = fixture('attribute-hover.ux', [
+	'<template>',
+	'  <div>',
+	'    <progress type="horizontal" percent="50"></progress>',
+	'  </div>',
+	'</template>',
 ].join('\n'));
 
 let client;
 try {
 	client = new LspClient();
 	await client.initialize();
+	check(
+		'服务端向客户端声明文档格式化能力',
+		client.capabilities?.documentFormattingProvider === true,
+		JSON.stringify(client.capabilities)
+	);
+	// 模拟扩展在运行期推送厂商私有扩展数据（热更新路径）
+	const vendorConfig = {
+		version: 1,
+		common: {
+			lifecycles: [
+				{
+					name: 'onVendorReady',
+					signature: 'onVendorReady(query?: object)',
+					target: 'page',
+					description: '厂商容器初始化完成时触发。',
+				},
+			],
+			apis: [
+				{
+					name: '$vendor',
+					kind: 'property',
+					signature: '$vendor: object',
+					description: '厂商扩展能力对象。',
+				},
+			],
+		},
+		components: [
+			{
+				name: 'vendor-chip',
+				description: '厂商私有标签组件。',
+				extends: 'div',
+				attributes: [{ name: 'level', type: 'enum', values: ['low', 'high'], default: 'low' }],
+				events: [{ name: 'change', params: 'MouseEvent' }],
+				styles: [{ name: 'glow', type: 'string' }],
+				methods: [{ name: 'refresh', params: [], returns: 'void' }],
+			},
+		],
+	};
+	client.notify('velo/updateCustomData', { configs: [vendorConfig] });
+	await new Promise(resolveWait => setTimeout(resolveWait, 500));
 	client.open(appUri);
 	client.open(pageUri);
 	client.open(sectionsUri);
 	client.open(expressionsUri);
+	client.open(forAttrUri);
 	client.open(stylesUri);
+	client.open(scssVarsUri);
+	client.open(lessVarsUri);
+	client.open(nestedScopeUri);
+	client.open(styleIdUri);
 	client.open(probeUri);
 	client.open(eventsUri);
 	client.open(idsUri);
 	client.open(classStaticUri);
+	client.open(classMultiUri);
+	client.open(resourceProjectUri);
 	client.open(classUnknownUri);
 	client.open(classDynamicUri);
 	client.open(selectorUri);
 	client.open(reverseStyleUri);
 	client.open(cssDiagnosticUri);
+	client.open(scssStyleCheckUri);
+	client.open(inlineStyleCheckUri);
 	client.open(jsImportUri);
 	client.open(jsTypesUri);
 	client.open(typedUri);
 	client.open(watchUri);
 	client.open(signatureUri);
 	client.open(configUri);
+	client.open(vendorUri);
+	client.open(vendorTagUri);
+	client.open(attributeHoverUri);
+	client.open(vendorDiagnosticUri);
+	client.open(vendorMissingUri);
 	// TypeScript 项目首次创建需要等待虚拟文档与诊断服务就绪。
 	await new Promise(resolveWait => setTimeout(resolveWait, 8000));
 
@@ -663,10 +1028,15 @@ try {
 
 	const elementArgs = await client.completion(pageUri, '/*ELEMENT_ARG*/');
 	checkLabels('$element 对象参数与回调补全', elementArgs, ['success', 'fail', 'complete']);
-	const success = elementArgs.find(item => item.label === 'success' && /^0_/.test(item.sortText ?? ''));
-	const fail = elementArgs.find(item => item.label === 'fail' && /^0_/.test(item.sortText ?? ''));
+	check(
+		'对象参数补全带过滤标记',
+		elementArgs.filter(item => item.sortText?.startsWith('0~')).map(item => item.label).sort().join(',') === 'complete,fail,success',
+		JSON.stringify(elementArgs.filter(item => item.sortText?.startsWith('0~')).map(item => item.label))
+	);
+	const success = elementArgs.find(item => item.label === 'success' && /^0~/.test(item.sortText ?? ''));
+	const fail = elementArgs.find(item => item.label === 'fail' && /^0~/.test(item.sortText ?? ''));
 	check('success 使用箭头函数片段', success?.textEdit?.newText === 'success: (res) => {\n\t$0\n},', JSON.stringify(success?.textEdit));
-	check('fail 使用双参数箭头函数片段', fail?.textEdit?.newText === 'fail: (msg, code) => {\n\t$0\n},', JSON.stringify(fail?.textEdit));
+	check('fail 使用双参数箭头函数片段', fail?.textEdit?.newText === 'fail: (errorCode, errorData) => {\n\t$0\n},', JSON.stringify(fail?.textEdit));
 	const failPrefix = await client.completion(pageUri, '/*FAIL_PREFIX*/');
 	checkLabels('输入 fa 可补全 fail', failPrefix, ['fail']);
 	const failInCallback = await client.completion(pageUri, '/*FAIL_IN_CALLBACK*/');
@@ -675,11 +1045,49 @@ try {
 	const elementIds = await client.completion(pageUri, '/*ELEMENT_ID*/');
 	check('$element 保留原生组件 id', itemLabels(elementIds).includes('native1'), JSON.stringify(itemLabels(elementIds)));
 	check('$element 排除自定义组件 id', !itemLabels(elementIds).includes('custom1'), JSON.stringify(itemLabels(elementIds)));
+	const selectedId = elementIds.find(item => item.label === 'native1');
+	check(
+		'选择 id 后光标定位到调用末尾',
+		selectedId?.textEdit?.newText === "native1')"
+			&& selectedId.textEdit.range.end.character === selectedId.textEdit.range.start.character + '/*ELEMENT_ID*/'.length + 2,
+		JSON.stringify(selectedId?.textEdit)
+	);
 	const nativeMembers = await client.completion(pageUri, '/*NATIVE_MEMBER*/');
 	checkLabels('$element 原生组件成员', nativeMembers, ['getBoundingClientRect']);
+	const plainMethodItem = nativeMembers.find(item => item.label === 'start' && /^0_/.test(item.sortText ?? ''));
+	check('$element 无参方法补全括号', plainMethodItem?.textEdit?.newText === 'start()', JSON.stringify(plainMethodItem?.textEdit));
+	const hookMethodItem = nativeMembers.find(item => item.label === 'getBoundingClientRect' && /^0_/.test(item.sortText ?? ''));
+	check(
+		'$element 异步钩子方法展开箭头函数',
+		hookMethodItem?.textEdit?.newText === [
+			'getBoundingClientRect({',
+			'\tsuccess: (res) => {',
+			'\t\t$0',
+			'\t},',
+			'\tfail: (errorCode, errorData) => {',
+			'\t},',
+			'\tcomplete: () => {',
+			'\t},',
+			'})',
+		].join('\n'),
+		JSON.stringify(hookMethodItem?.textEdit)
+	);
 	const customElementMembers = await client.completion(pageUri, '/*CUSTOM_ELEMENT_MEMBER*/');
 	const quickCustomElementMembers = customElementMembers.filter(item => /^0_/.test(item.sortText ?? ''));
 	check('$element 不为自定义组件提供 DOM 成员', !itemLabels(quickCustomElementMembers).includes('getBoundingClientRect'));
+	// `$el` 可能同时匹配 TypeScript 的普通词补全，片段补全项必须带上引号与光标位置
+	const elementApiItems = await client.completion(pageUri, '/*ELEMENT_API*/');
+	const elementApiItem = elementApiItems.find(item => item.label === '$element' && item.insertTextFormat === 2);
+	check(
+		'$element 补全自动插入引号',
+		elementApiItem?.textEdit?.newText === "\\$element('$0')",
+		JSON.stringify(elementApiItem)
+	);
+	check(
+		'$element 补全插入后自动拉起 id 补全',
+		elementApiItem?.command?.command === 'editor.action.triggerSuggest',
+		JSON.stringify(elementApiItem?.command)
+	);
 
 	const childIds = await client.completion(pageUri, '/*CHILD_ID*/');
 	checkLabels('$child 自定义组件 id', childIds, ['custom1', 'customWithoutTitle']);
@@ -743,8 +1151,83 @@ try {
 	});
 	check('模块 Promise 说明', JSON.stringify(fetchHover?.contents ?? '').includes('Promise'), JSON.stringify(fetchHover));
 
+	const importStatements = await client.completion(localImportUri, 'import\n', 'import'.length);
+	checkLabels('import 提示全部系统接口', importStatements, [
+		"import fetch from '@system.fetch';",
+		"import router from '@system.router';",
+		"import storage from '@system.storage';",
+		"import file from '@system.file';",
+		"import uploader from '@system.uploader';",
+		"import geolocation from '@system.geolocation';",
+	]);
+	const filteredImport = await client.completion(localImportUri, 'import f', 'import f'.length);
+	checkLabels('import f 提示系统接口与本地导出', filteredImport, [
+		"import fetch from '@system.fetch';",
+		"import { format } from './utils/format';",
+		"import formatAll from './utils/format';",
+		"import { formatDate } from '../utils/helper';",
+	]);
+	check(
+		'import f 过滤不匹配的系统接口',
+		!itemLabels(filteredImport).includes("import router from '@system.router';"),
+		JSON.stringify(itemLabels(filteredImport))
+	);
+	const fetchImport = filteredImport.find(item => item.label === "import fetch from '@system.fetch';");
+	check(
+		'系统接口整句导入替换已输入前缀',
+		fetchImport?.textEdit?.newText === "import fetch from '@system.fetch';",
+		JSON.stringify(fetchImport?.textEdit)
+	);
+	check(
+		'系统接口整句导入排序优先于本地脚本',
+		/^0_/.test(fetchImport?.sortText ?? '')
+			&& filteredImport.findIndex(item => /^1_/.test(item.sortText ?? '')) > filteredImport.indexOf(fetchImport),
+		JSON.stringify(itemLabels(filteredImport))
+	);
+	const localImportPaths = await client.completion(localImportUri, "'../utils/", "'../utils/".length);
+	checkLabels('引号内本地脚本路径补全', localImportPaths, ['helper.js']);
+
+	const trailingImport = await client.completion(localImportUri, 'import f ', 'import f '.length);
+	checkLabels('import f 末尾带空格仍提示系统接口', trailingImport, [
+		"import fetch from '@system.fetch';",
+	]);
+	const fromImport = await client.completion(localImportUri, 'import fetch from ', 'import fetch from '.length);
+	checkLabels('import fetch from 补全整句导入', fromImport, [
+		"import fetch from '@system.fetch';",
+	]);
+	const fromImportItem = fromImport.find(item => item.label === "import fetch from '@system.fetch';");
+	check(
+		'import fetch from 替换整行而非重复追加',
+		fromImportItem?.textEdit?.newText === "import fetch from '@system.fetch';",
+		JSON.stringify(fromImportItem?.textEdit)
+	);
+	check(
+		'整句导入过滤文本与整行替换范围匹配',
+		String(fromImportItem?.filterText ?? '').startsWith('import '),
+		JSON.stringify(fromImportItem?.filterText)
+	);
+	const aliasSource = await client.completion(
+		localImportUri,
+		"import fetch from '@f'",
+		"import fetch from '@f".length
+	);
+	checkLabels('@f 按默认导入名关联系统模块', aliasSource, ['@system.fetch']);
+	const fromNoSpace = await client.completion(localImportUri, 'import router from', 'import router from'.length);
+	checkLabels('import x from 无末尾空格也补全整句', fromNoSpace, [
+		"import router from '@system.router';",
+	]);
+
 	const computedItems = await client.completion(sectionsUri, '/*COMPUTED*/');
 	checkLabels('组件顶层 computed 补全', computedItems, ['computed']);
+	const sectionItems = await client.completion(sectionsUri, '/*SECTION*/');
+	const dataSection = sectionItems.find(item => item.label === 'data');
+	const externalClassesSection = sectionItems.find(item => item.label === 'externalClasses');
+	check(
+		'组件顶层配置段补全带结尾逗号',
+		dataSection?.textEdit?.newText === 'data: {\n\t$0\n},'
+			&& externalClassesSection?.textEdit?.newText === "externalClasses: ['$0'],",
+		JSON.stringify([dataSection?.textEdit, externalClassesSection?.textEdit])
+	);
 	const lifecycleItems = await client.completion(sectionsUri, '/*LIFECYCLE*/');
 	checkLabels('页面生命周期补全', lifecycleItems, ['onShow']);
 
@@ -769,6 +1252,26 @@ try {
 	checkLabels('方法返回值成员补全', methodMembers, ['name', 'score']);
 	const computedMembers = await client.completion(expressionsUri, '/*COMPUTED_MEMBER*/');
 	checkLabels('computed 返回值成员补全', computedMembers, ['label']);
+	const forAttrItems = await client.completion(forAttrUri, 'for="{{li', 'for="{{li'.length);
+	checkLabels('for 指令表达式补全 script 字段', forAttrItems, ['list']);
+	const textExprItems = await client.completion(forAttrUri, '<text>{{', '<text>{{'.length);
+	checkLabels('模板文本内容 {{ 补全表达式字段', textExprItems, ['list']);
+	checkLabels(
+		'{{ }} 补全 data / public / private / computed / 方法',
+		textExprItems,
+		['dataField', 'publicField', 'list', 'computedField', 'methodField']
+	);
+	check(
+		'{{ }} 不提示生命周期方法',
+		!itemLabels(textExprItems).includes('onShow'),
+		JSON.stringify(itemLabels(textExprItems))
+	);
+	const triggers = client.capabilities?.completionProvider?.triggerCharacters ?? [];
+	check(
+		'服务端声明 { 为补全触发字符',
+		triggers.includes('{'),
+		JSON.stringify(triggers)
+	);
 	const stringMembers = await client.completion(expressionsUri, '/*STRING_MEMBER*/');
 	checkLabels('字符串内建成员补全', stringMembers, ['toUpperCase', 'slice']);
 	const memberHover = await client.request('textDocument/hover', {
@@ -780,6 +1283,16 @@ try {
 	const expressionMessages = expressionDiagnostics.map(diagnostic => diagnostic.message);
 	check('确定缺失的对象成员诊断', expressionMessages.includes("Property 'missingMember' is not defined on object 'user'."), JSON.stringify(expressionMessages));
 	check('有效深层成员与动态值不误报', !expressionMessages.some(message => /Property '(?:name|city|anyMember)'/.test(message)), JSON.stringify(expressionMessages));
+	// 模板中引用不存在的字段 / 成员会直接导致渲染异常，按错误级别报告
+	const undefinedFieldDiagnostic = expressionDiagnostics.find(diagnostic =>
+		diagnostic.message === "'tex1t' is not defined."
+	);
+	check('模板未定义字段为错误级别', undefinedFieldDiagnostic?.severity === 1, JSON.stringify(undefinedFieldDiagnostic));
+	check(
+		'模板缺失成员为错误级别',
+		expressionDiagnostics.find(diagnostic => diagnostic.message.includes("Property 'missingMember'"))?.severity === 1,
+		JSON.stringify(expressionDiagnostics.map(diagnostic => [diagnostic.message, diagnostic.severity]))
+	);
 
 	const listProperties = await client.completion(stylesUri, '/*LIST_PROPERTY*/');
 	const listDirection = listProperties.find(item => item.label === 'flex-direction');
@@ -794,13 +1307,28 @@ try {
 	checkLabels('未匹配选择器保留公共样式', commonProperties, ['width']);
 	check('未匹配选择器不提示组件私有样式', !itemLabels(commonProperties).some(label => label === 'lines' || label === 'columns'), JSON.stringify(itemLabels(commonProperties)));
 
+	const booleanValues = await client.completion(pageUri, '<div forcedark=""', '<div forcedark="'.length);
+	checkLabels('布尔属性值补全 true/false', booleanValues, ['true', 'false']);
+	const overflowValues = await client.completion(pageUri, '<div overflow=""', '<div overflow="'.length);
+	checkLabels('公共枚举属性值补全 visible/hidden', overflowValues, ['visible', 'hidden']);
+	// 已输入前缀时服务端仍返回全部枚举值，前缀过滤由编辑器完成
+	const overflowPrefixed = await client.completion(pageUri, 'overflow="f"', 'overflow="f'.length);
+	checkLabels('枚举属性值不因前缀被服务端丢弃', overflowPrefixed, ['visible', 'hidden']);
+
 	const diagnostics = await client.diagnostics(pageUri);
 	const messages = diagnostics.map(diagnostic => diagnostic.message);
 	check('必填 props 跨文件诊断', messages.some(message => message === "Missing required prop 'title' on <child-card>."), JSON.stringify(messages));
 	check('动态组件未知 is 诊断', messages.some(message => message.includes("Unknown component 'unknown-card'")), JSON.stringify(messages));
 	check('已导入与内置 is 不误报', !messages.some(message => /Unknown component '(?:child-card|div)'/.test(message)), JSON.stringify(messages));
 	check('动态 is 表达式不误报', !messages.some(message => message.includes('currentComponent') && message.includes('Unknown component')), JSON.stringify(messages));
-	const modelDiagnostics = messages.filter(message => message.startsWith("The value of 'model:value'"));
+	const booleanMessages = messages.filter(message => message.includes('Expected: true | false'));
+	check(
+		'非法布尔属性值警告',
+		booleanMessages.length === 1 &&
+			booleanMessages[0] === "'qq' is not a valid value for 'forcedark' on <div>. Expected: true | false.",
+		JSON.stringify(booleanMessages)
+	);
+	const modelDiagnostics = messages.filter(message => message.startsWith("'model:value' must be a single expression"));
 	check('model 静态值与混合文本诊断', modelDiagnostics.length === 2, JSON.stringify(modelDiagnostics));
 	check('未知插槽名诊断', messages.some(message => message.includes("Unknown slot 'missing'")), JSON.stringify(messages));
 	const unknownSlotMessages = messages.filter(message => message.includes('Unknown slot'));
@@ -809,7 +1337,8 @@ try {
 	const probeDiagnostics = await client.diagnostics(probeUri);
 	const probeMessages = probeDiagnostics.map(diagnostic => diagnostic.message);
 	check('重复声明状态区块诊断', probeMessages.includes("Duplicate declaration 'data' in component options."), JSON.stringify(probeMessages));
-	check('重复声明方法诊断', probeMessages.includes("Duplicate declaration 'foo' in 'methods'."), JSON.stringify(probeMessages));
+	check('重复声明生命周期诊断', probeMessages.includes("Duplicate declaration 'onShow' in component options."), JSON.stringify(probeMessages));
+	check('重复声明方法诊断', probeMessages.includes("Duplicate declaration 'foo' in component options."), JSON.stringify(probeMessages));
 	check('方法之间缺少逗号诊断', probeMessages.includes("Missing comma before 'baz'."), JSON.stringify(probeMessages));
 	check('未定义状态访问诊断', probeMessages.includes("'notDefinedField' is not defined on 'this'."), JSON.stringify(probeMessages));
 	check('未定义方法访问诊断', probeMessages.includes("'notDefinedMethod' is not defined on 'this'."), JSON.stringify(probeMessages));
@@ -833,23 +1362,64 @@ try {
 	// 脚本类型推断（JavaScript）
 	const jsTypeMessages = (await client.diagnostics(jsTypesUri)).map(diagnostic => diagnostic.message);
 	check(
-		'data 字段赋值类型不一致诊断',
-		jsTypeMessages.includes("Type 'string' is not assignable to type 'number' for 'this.count'."),
+		'JavaScript 不做静态类型赋值检查',
+		!jsTypeMessages.some(message => message.includes('is not assignable to type')),
+		JSON.stringify(jsTypeMessages)
+	);
+
+	// 脚本 lint：未使用 import 与未定义函数调用
+	const lintDiagnostics = await client.diagnostics(lintUri);
+	const lintMessages = lintDiagnostics.map(diagnostic => diagnostic.message);
+	check(
+		'未使用 import 诊断',
+		lintMessages.includes("Import 'b' is declared but never used.")
+			&& lintMessages.includes("Import 'unusedDefault' is declared but never used."),
+		JSON.stringify(lintMessages)
+	);
+	check(
+		'已使用 import 不误报',
+		!lintMessages.some(message => message.includes("Import 'a'")),
+		JSON.stringify(lintMessages)
+	);
+	check(
+		'未定义函数调用诊断',
+		lintMessages.includes("Function 'c' is not defined."),
+		JSON.stringify(lintMessages)
+	);
+	check(
+		'脚本 lint 为错误级别',
+		lintDiagnostics
+			.filter(diagnostic => diagnostic.message.includes("Import 'b'") || diagnostic.message.includes("Function 'c'"))
+			.every(diagnostic => diagnostic.severity === 1),
+		JSON.stringify(lintDiagnostics.map(diagnostic => [diagnostic.message, diagnostic.severity]))
+	);
+	check(
+		'方法定义不误报未定义函数',
+		!lintMessages.some(message => message.includes("Function 'onInit'")),
+		JSON.stringify(lintMessages)
+	);
+	const unusedImportDiagnostic = lintDiagnostics.find(diagnostic => diagnostic.message.includes("Import 'b'"));
+	const unusedImportActions = unusedImportDiagnostic
+		? await client.request('textDocument/codeAction', {
+			textDocument: { uri: lintUri },
+			range: unusedImportDiagnostic.range,
+			context: { diagnostics: [unusedImportDiagnostic] },
+		})
+		: [];
+	check(
+		'未使用 import 快速修复',
+		Array.isArray(unusedImportActions)
+			&& unusedImportActions.some(action => action.title === "Remove unused import 'b'"),
+		JSON.stringify(unusedImportActions)
+	);
+	check(
+		'qa_ 前缀动态成员不报属性不存在',
+		!jsTypeMessages.some(message => message === "'qa_cache' is not defined on 'this'."),
 		JSON.stringify(jsTypeMessages)
 	);
 	check(
-		'props 字段赋值类型不一致诊断',
-		jsTypeMessages.includes("Type 'number' is not assignable to type 'string' for 'this.title'."),
-		JSON.stringify(jsTypeMessages)
-	);
-	check(
-		'动态 this 成员沿用首次赋值类型',
-		jsTypeMessages.includes("Type 'string' is not assignable to type 'number' for 'this.cache'."),
-		JSON.stringify(jsTypeMessages)
-	);
-	check(
-		'动态 this 成员不报属性不存在',
-		!jsTypeMessages.some(message => message === "'cache' is not defined on 'this'."),
+		'未加前缀的动态赋值提示未定义',
+		jsTypeMessages.some(message => message === "'plain' is not defined on 'this'."),
 		JSON.stringify(jsTypeMessages)
 	);
 
@@ -950,14 +1520,14 @@ try {
 	});
 	check(
 		'未定义方法快速修复',
-		Array.isArray(methodFixes) && methodFixes.some(action => action.title === "Declare method 'notDefinedMethod' in 'methods'"),
+		Array.isArray(methodFixes) && methodFixes.some(action => action.title === "Declare method 'notDefinedMethod'"),
 		JSON.stringify(methodFixes)
 	);
 
 	// 事件处理器缺失诊断与快速修复
 	const eventDiagnostics = await client.diagnostics(eventsUri);
 	const eventMessages = eventDiagnostics.map(diagnostic => diagnostic.message);
-	const missingHandlerMessages = eventMessages.filter(message => message === "Event handler 'missingHandler' is not defined in 'methods'.");
+	const missingHandlerMessages = eventMessages.filter(message => message === "Event handler 'missingHandler' is not defined.");
 	check('事件处理器缺失诊断', missingHandlerMessages.length === 2, JSON.stringify(eventMessages));
 	check(
 		'事件处理器合法/动态/调用表达式不误报',
@@ -980,7 +1550,7 @@ try {
 	const idMessages = (await client.diagnostics(idsUri)).map(diagnostic => diagnostic.message);
 	check(
 		'重复 id 诊断',
-		idMessages.includes("Duplicate id 'dup'. Ids must be unique within a component."),
+		idMessages.includes("Duplicate id 'dup'."),
 		JSON.stringify(idMessages)
 	);
 	check(
@@ -1039,6 +1609,11 @@ try {
 	// 模板 class 补全 / hover / 定义跳转
 	const classCompletions = await client.completion(classStaticUri, 'class="box"', 'class="'.length);
 	checkLabels('模板 class 补全', classCompletions, ['box', 'label']);
+	check(
+		'class 补全支持引号触发',
+		(client.capabilities?.completionProvider?.triggerCharacters ?? []).includes('"'),
+		JSON.stringify(client.capabilities?.completionProvider)
+	);
 	const classPrefixCompletions = await client.completion(classStaticUri, 'class="box"', 'class="bo'.length);
 	check(
 		'class 补全按前缀过滤',
@@ -1055,6 +1630,105 @@ try {
 		classHoverText.includes('.box') && classHoverText.includes('width: 100px'),
 		classHoverText
 	);
+	const classHoverValue = classHover?.contents?.value ?? '';
+	check(
+		'class hover 不重复展示 class 名称',
+		!classHoverValue.includes('**`box`**') && classHoverValue.trim().startsWith('```css'),
+		classHoverValue
+	);
+	const singleClassHover = await client.request('textDocument/hover', {
+		textDocument: { uri: classMultiUri },
+		position: positionAt(classMultiUri, 'class="box label"', 'class="b'.length),
+	});
+	const singleClassHoverText = JSON.stringify(singleClassHover?.contents ?? '');
+	check(
+		'单 class hover 只展示自身样式',
+		singleClassHoverText.includes('.box') &&
+			singleClassHoverText.includes('width: 100px') &&
+			!singleClassHoverText.includes('.label') &&
+			!singleClassHoverText.includes('color: red'),
+		singleClassHoverText
+	);
+	const allClassHover = await client.request('textDocument/hover', {
+		textDocument: { uri: classMultiUri },
+		position: positionAt(classMultiUri, 'class="box label"', 'cl'.length),
+	});
+	const allClassHoverText = JSON.stringify(allClassHover?.contents ?? '');
+	check(
+		'class 属性 hover 按顺序展示全部静态样式',
+		allClassHoverText.includes('.box') &&
+			allClassHoverText.includes('width: 100px') &&
+			allClassHoverText.includes('.label') &&
+			allClassHoverText.includes('color: red') &&
+			allClassHoverText.indexOf('.box') < allClassHoverText.indexOf('.label'),
+		allClassHoverText
+	);
+	// 资源路径补全：`/` 相对项目 src 目录，CSS url() 与模板属性一致
+	const rootResourceItems = await client.completion(
+		resourceProjectUri,
+		'src="/"',
+		'src="/'.length
+	);
+	checkLabels('资源路径 / 补全 src 根目录', rootResourceItems, ['images/']);
+	check(
+		'目录补全不追加结尾斜杠',
+		rootResourceItems.find(item => item.label === 'images/')?.textEdit?.newText === 'images',
+		JSON.stringify(rootResourceItems.find(item => item.label === 'images/'))
+	);
+	const nestedResourceItems = await client.completion(
+		resourceProjectUri,
+		'src="/images/"',
+		'src="/images/'.length
+	);
+	checkLabels('资源路径 /images/ 补全图片文件', nestedResourceItems, ['a.png', 'b.jpg']);
+	const lottieItems = await client.completion(
+		resourceProjectUri,
+		'source="/anim/"',
+		'source="/anim/'.length
+	);
+	checkLabels('Lottie 资源路径补全', lottieItems, ['loader.json']);
+	const cssResourceItems = await client.completion(
+		resourceProjectUri,
+		'url(/images/)',
+		'url(/images/'.length
+	);
+	checkLabels('CSS url() 资源路径补全', cssResourceItems, ['a.png', 'b.jpg']);
+	const templateDefinition = await client.request('textDocument/definition', {
+		textDocument: { uri: resourceProjectUri },
+		position: positionAt(resourceProjectUri, '../shared/logo.png'),
+	});
+	const templateDefinitionUri = Array.isArray(templateDefinition)
+		? templateDefinition[0]?.targetUri ?? templateDefinition[0]?.uri
+		: templateDefinition?.targetUri ?? templateDefinition?.uri;
+	check(
+		'资源路径跳转到文件',
+		templateDefinitionUri?.endsWith('/resource-project/src/shared/logo.png'),
+		JSON.stringify(templateDefinition)
+	);
+	const cssDefinition = await client.request('textDocument/definition', {
+		textDocument: { uri: resourceProjectUri },
+		position: positionAt(resourceProjectUri, 'url(/images/a.png)', 'url(/images/'.length),
+	});
+	const cssDefinitionUri = Array.isArray(cssDefinition)
+		? cssDefinition[0]?.targetUri ?? cssDefinition[0]?.uri
+		: cssDefinition?.targetUri ?? cssDefinition?.uri;
+	check(
+		'CSS url() 资源路径跳转到文件',
+		cssDefinitionUri?.endsWith('/resource-project/src/images/a.png'),
+		JSON.stringify(cssDefinition)
+	);
+	const resourceMessages = (await client.diagnostics(resourceProjectUri)).map(
+		diagnostic => diagnostic.message
+	);
+	check(
+		'资源路径缺失提示且不误报已有文件',
+		resourceMessages.some(message => message.includes("/images/missing.png")) &&
+			resourceMessages.some(message => message.includes('/images/missing-bg.png')) &&
+			!resourceMessages.some(message => message.includes('/images/a.png')) &&
+			!resourceMessages.some(message => message.includes('../shared/logo.png')),
+		JSON.stringify(resourceMessages)
+	);
+
 	const classDefinition = await client.request('textDocument/definition', {
 		textDocument: { uri: classStaticUri },
 		position: positionAt(classStaticUri, 'class="box"', 'class="b'.length),
@@ -1078,6 +1752,57 @@ try {
 	);
 	const idSelectors = await client.completion(selectorUri, '  #\n</style>', 3);
 	checkLabels('选择器补全模板 id', idSelectors, ['rootId']);
+
+	// 嵌套选择器补全：按父选择器过滤到对应子节点
+	const scopeCompletions = await client.completion(nestedScopeUri, '  ./*SCOPE*/', '  .'.length);
+	checkLabels('嵌套选择器补全子节点 class', scopeCompletions, ['item', 'item-label']);
+	check(
+		'嵌套补全过滤其他节点 class',
+		!itemLabels(scopeCompletions).includes('panel-title') && !itemLabels(scopeCompletions).includes('panel'),
+		JSON.stringify(itemLabels(scopeCompletions))
+	);
+
+	// 模板 id 属性补全：读取 <style> 的 #id
+	const idAttributeCompletions = await client.completion(styleIdUri, '<div id=""', '<div id="'.length);
+	checkLabels('模板 id 属性补全样式 id', idAttributeCompletions, ['rootId']);
+
+	// 预处理器变量 hover：展示定义、代入值与计算值
+	const scssHover = await client.hover(scssVarsUri, 'width: $double', 'width: $'.length);
+	const scssHoverText = JSON.stringify(scssHover?.contents ?? '');
+	check(
+		'scss 变量 hover 展示定义与计算值',
+		scssHoverText.includes('$double: $base * 2') && scssHoverText.includes('计算值') && scssHoverText.includes('20px'),
+		scssHoverText
+	);
+	const lessHover = await client.hover(lessVarsUri, 'height: @size', 'height: @'.length);
+	const lessHoverText = JSON.stringify(lessHover?.contents ?? '');
+	check(
+		'less 变量 hover 展示计算值',
+		lessHoverText.includes('计算值') && lessHoverText.includes('10px'),
+		lessHoverText
+	);
+
+	// 变量使用处内联显示解析值（含 @import 引入的变量）
+	const styleHints = (await client.inlayHints(styleHintsUri)) ?? [];
+	const hintLabels = styleHints.map(hint => String(hint.label));
+	check(
+		'样式变量内联显示变量值',
+		hintLabels.includes('= 10px') && hintLabels.includes('= 0.5'),
+		JSON.stringify(hintLabels)
+	);
+	check(
+		'样式变量内联显示导入文件中的变量值',
+		hintLabels.includes('= #123456'),
+		JSON.stringify(hintLabels)
+	);
+	const importedHover = JSON.stringify(
+		(await client.hover(styleHintsUri, 'color: $brand', 'color: $'.length))?.contents ?? ''
+	);
+	check(
+		'导入文件变量 hover 展示来源与值',
+		importedHover.includes('#123456') && importedHover.includes('style-vars.scss'),
+		importedHover
+	);
 
 	// <style> 选择器反向跳转到模板
 	const reverseClassDefinitions = await client.request('textDocument/definition', {
@@ -1116,6 +1841,94 @@ try {
 	check('重复样式属性诊断', cssMessages.includes("Duplicate style property 'color'."), JSON.stringify(cssMessages));
 	check('重复选择器诊断', cssMessages.includes("Duplicate selector '.box'."), JSON.stringify(cssMessages));
 
+	// SCSS 嵌套中的未知属性 + 组件私有样式归属校验
+	const scssMessages = (await client.diagnostics(scssStyleCheckUri)).map(diagnostic => diagnostic.message);
+	check(
+		'SCSS 嵌套中的未知样式属性诊断',
+		scssMessages.includes("Unknown style property 'aa'."),
+		JSON.stringify(scssMessages)
+	);
+	check(
+		'组件私有样式用于其它组件时警告',
+		scssMessages.some(
+			message =>
+				message.startsWith("Style property 'lines' is only supported by ")
+				&& message.includes('<text>')
+				&& message.endsWith('not by <div>.')
+		),
+		JSON.stringify(scssMessages)
+	);
+	check(
+		'组件私有样式在对应组件上不误报',
+		scssMessages.filter(message => message.includes("'lines'")).length === 1,
+		JSON.stringify(scssMessages)
+	);
+
+	// 内联 style 属性诊断
+	const inlineMessages = (await client.diagnostics(inlineStyleCheckUri)).map(diagnostic => diagnostic.message);
+	check(
+		'内联样式未知属性诊断',
+		inlineMessages.includes("Unknown style property 'aa'."),
+		JSON.stringify(inlineMessages)
+	);
+	check(
+		'内联样式非法枚举值诊断',
+		inlineMessages.includes("Invalid value 'sideways' for 'flex-direction'."),
+		JSON.stringify(inlineMessages)
+	);
+	check(
+		'内联样式组件私有样式归属警告',
+		inlineMessages.some(
+			message =>
+				message.startsWith("Style property 'lines' is only supported by ")
+				&& message.endsWith('not by <div>.')
+		),
+		JSON.stringify(inlineMessages)
+	);
+	check(
+		'内联样式合法属性与动态绑定不误报',
+		inlineMessages.filter(message => message.includes("'lines'")).length === 1,
+		JSON.stringify(inlineMessages)
+	);
+
+	// <style> 起始标签诊断：嵌套语法需要预处理器、scoped 不受支持
+	const nestedMessages = (await client.diagnostics(nestedStyleUri)).map(diagnostic => diagnostic.message);
+	check(
+		'未声明预处理器的嵌套规则诊断',
+		nestedMessages.includes('Nested rules require a preprocessor. Add lang="less" or lang="scss" to the <style> block.'),
+		JSON.stringify(nestedMessages)
+	);
+	const nestedScssMessages = (await client.diagnostics(nestedScssUri)).map(diagnostic => diagnostic.message);
+	check(
+		'scss 嵌套规则不误报',
+		!nestedScssMessages.some(message => message.startsWith('Nested rules require a preprocessor')),
+		JSON.stringify(nestedScssMessages)
+	);
+	const scopedMessages = (await client.diagnostics(scopedStyleUri)).map(diagnostic => diagnostic.message);
+	check(
+		'scoped 属性诊断',
+		scopedMessages.includes("The 'scoped' attribute is not supported in quickapp style blocks."),
+		JSON.stringify(scopedMessages)
+	);
+
+	// <style> / <script> 起始标签 lang 补全
+	const styleLangAttr = await client.completion(blockLangUri, '<style lan', '<style lan'.length);
+	checkLabels('style 标签 lang 属性补全', styleLangAttr, ['lang']);
+	check(
+		'lang 属性插入后自动拉起取值补全',
+		styleLangAttr.find(item => item.label === 'lang')?.textEdit?.newText === 'lang="$0"'
+			&& styleLangAttr.find(item => item.label === 'lang')?.command?.command === 'editor.action.triggerSuggest',
+		JSON.stringify(styleLangAttr.find(item => item.label === 'lang'))
+	);
+	const scriptLangAttr = await client.completion(blockLangUri, '<script lan', '<script lan'.length);
+	checkLabels('script 标签 lang 属性补全', scriptLangAttr, ['lang']);
+	const styleLangValues = await client.completion(blockLangUri, 'lang="sc', 'lang="sc'.length);
+	checkLabels('style lang 值补全 scss', styleLangValues, ['scss']);
+	const scriptLangValues = await client.completion(blockLangUri, 'lang="t', 'lang="t'.length);
+	checkLabels('script lang 值补全 ts', scriptLangValues, ['ts']);
+	const styleAllLangValues = await client.completion(blockLangUri, 'lang="sc', 'lang="'.length);
+	checkLabels('style lang 值包含预处理器', styleAllLangValues, ['less', 'scss', 'sass', 'stylus']);
+
 	// JS 相对导入跳转
 	const importDefinitions = await client.request('textDocument/definition', {
 		textDocument: { uri: jsImportUri },
@@ -1132,13 +1945,35 @@ try {
 	const symbolNames = collectSymbolNames(symbols);
 	check(
 		'脚本大纲包含区块与方法',
-		['data', 'methods', 'bar', 'baz'].every(name => symbolNames.includes(name)),
+		['data', 'foo', 'bar', 'baz'].every(name => symbolNames.includes(name)),
 		JSON.stringify(symbolNames)
 	);
 	check(
 		'脚本大纲包含嵌套对象与数组项',
 		['user', 'name', 'label'].every(name => symbolNames.includes(name)),
 		JSON.stringify(symbolNames)
+	);
+	// 空字符串数组项不能作为符号名返回，否则 VS Code 抛 name must not be falsy
+	const emptySymbolText = [
+		'<template>',
+		'  <div class="root"></div>',
+		'</template>',
+		'<script>',
+		'export default {',
+		"  externalClasses: [''],",
+		'  onInit() {}',
+		'}',
+		'</script>',
+	].join('\n');
+	const emptySymbolUri = fixture('symbols-empty.ux', emptySymbolText);
+	client.open(emptySymbolUri);
+	await new Promise(resolveWait => setTimeout(resolveWait, 500));
+	const emptySymbols = await client.request('textDocument/documentSymbol', { textDocument: { uri: emptySymbolUri } });
+	const emptySymbolNames = collectSymbolNames(emptySymbols);
+	check(
+		'大纲不返回空名称符号',
+		emptySymbolNames.every(name => !!name),
+		JSON.stringify(emptySymbolNames)
 	);
 
 	// 低优先级语言能力：定义跳转、事件名、选项、模块、内联提示与语义高亮
@@ -1171,8 +2006,13 @@ try {
 		JSON.stringify(lowMessages)
 	);
 	check(
+		'methods 区块不再作为合法选项',
+		lowMessages.includes("Unknown component option 'methods'."),
+		JSON.stringify(lowMessages)
+	);
+	check(
 		'已知选项与生命周期不误报',
-		!lowMessages.some(message => /Unknown component option '(?:data|methods|onReady)'/.test(message)),
+		!lowMessages.some(message => /Unknown component option '(?:data|onReady)'/.test(message)),
 		JSON.stringify(lowMessages)
 	);
 	check(
@@ -1184,6 +2024,15 @@ try {
 		'未知模块成员诊断',
 		lowMessages.includes("'@system.router' has no member 'navigateTo'."),
 		JSON.stringify(lowMessages)
+	);
+	const dataConflictDiagnostics = await client.diagnostics(dataConflictUri);
+	const dataConflict = dataConflictDiagnostics.find(
+		item => item.message === "'data' cannot be used together with public/protected/private."
+	);
+	check(
+		'data 与 private 冲突为错误级别',
+		dataConflict?.severity === 1,
+		JSON.stringify(dataConflictDiagnostics)
 	);
 	check(
 		'已声明模块成员不误报',
@@ -1225,6 +2074,68 @@ try {
 		JSON.stringify([...tokenTypes])
 	);
 
+	// 整文件格式化：模板根节点需要相对 <template> 缩进一层
+	const formatText = [
+		'<template>',
+		'<div class="ad-native-root">',
+		'<marquee id="marquee1"></marquee>',
+		'</div>',
+		'</template>',
+		'<script>',
+		'export default {',
+		'  onInit() {}',
+		'}',
+		'</script>',
+	].join('\n');
+	const formatUri = fixture('format-case.ux', formatText);
+	client.open(formatUri);
+	await new Promise(resolveWait => setTimeout(resolveWait, 500));
+	const formatEdits = await client.request('textDocument/formatting', {
+		textDocument: { uri: formatUri },
+		options: { tabSize: 2, insertSpaces: true },
+	});
+	const formattedText = Array.isArray(formatEdits) && formatEdits.length ? formatEdits[0].newText : '';
+	check(
+		'模板根节点格式化后带缩进',
+		formattedText.includes('<template>\n  <div class="ad-native-root">\n    <marquee id="marquee1"></marquee>\n  </div>\n</template>'),
+		JSON.stringify(formatEdits)
+	);
+
+	// 已有错误缩进的子节点也要被纠正
+	const nestedFormatUri = fixture('format-nested.ux', [
+		'<template>',
+		'  <div class="ad-native-root">',
+		'',
+		'',
+		'',
+		'  <image src="/assets/images/logo.png"></image>',
+		'  </div>',
+		'</template>',
+		'<script>',
+		'export default {',
+		"  private: { text: '' },",
+		'  onInit() {}',
+		'};',
+		'</script>',
+		"<style lang='scss'>",
+		'.ad-native-root {',
+		'  flex-direction: column;',
+		'}',
+		'</style>',
+	].join('\n'));
+	client.open(nestedFormatUri);
+	await new Promise(resolveWait => setTimeout(resolveWait, 500));
+	const nestedEdits = await client.request('textDocument/formatting', {
+		textDocument: { uri: nestedFormatUri },
+		options: { tabSize: 2, insertSpaces: true },
+	});
+	const nestedText = Array.isArray(nestedEdits) && nestedEdits.length ? nestedEdits[0].newText : '';
+	check(
+		'模板子节点格式化后按层级缩进',
+		nestedText.includes('    <image src="/assets/images/logo.png"></image>'),
+		JSON.stringify(nestedEdits)
+	);
+
 	// 诊断开关配置
 	const packageJson = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
 	const configProperties = packageJson.contributes?.configuration?.properties ?? {};
@@ -1254,6 +2165,89 @@ try {
 		'恢复 script 诊断后重新返回诊断',
 		configOnMessages.includes("Watched property 'missing' is not defined in 'data'."),
 		JSON.stringify(configOnMessages)
+	);
+
+	// 厂商私有扩展数据：标签、属性值、私有样式、方法、生命周期与实例 API
+	const vendorTags = await client.completion(vendorTagUri, '<vendo', '<vendo'.length);
+	checkLabels('厂商自定义组件标签补全', vendorTags, ['vendor-chip']);
+	const vendorValues = await client.completion(vendorUri, 'level=""', 'level="'.length);
+	checkLabels('厂商组件枚举属性值补全', vendorValues, ['low', 'high']);
+	const vendorStyles = await client.completion(vendorUri, 'style=""', 'style="'.length);
+	checkLabels('厂商组件私有样式补全', vendorStyles, ['glow']);
+	const vendorMethods = await client.completion(vendorUri, '/*VENDOR_METHOD*/');
+	checkLabels('$element 厂商组件方法补全', vendorMethods, ['refresh']);
+	const vendorLifecycles = await client.completion(vendorUri, '/*VENDOR_LIFECYCLE*/');
+	checkLabels('厂商自定义生命周期补全', vendorLifecycles, ['onVendorReady']);
+	const vendorApis = await client.completion(vendorUri, '/*VENDOR_API*/');
+	checkLabels('厂商自定义实例 API 补全', vendorApis, ['$vendor']);
+	const vendorMessages = (await client.diagnostics(vendorDiagnosticUri)).map(diagnostic => diagnostic.message);
+	check(
+		'厂商生命周期不产生未知选项诊断',
+		!vendorMessages.some(message => message.includes("Unknown component option 'onVendorReady'")),
+		JSON.stringify(vendorMessages)
+	);
+	const vendorTagMessages = (await client.diagnostics(vendorUri)).map(diagnostic => diagnostic.message);
+	check(
+		'厂商组件不产生未知标签诊断',
+		!vendorTagMessages.some(message => message.includes("Unknown tag 'vendor-chip'")),
+		JSON.stringify(vendorTagMessages)
+	);
+	const vendorMissingMessages = (await client.diagnostics(vendorMissingUri)).map(
+		diagnostic => diagnostic.message
+	);
+	check(
+		'未知标签提示列出已加载的厂商组件',
+		vendorMissingMessages.some(
+			message => message.includes("Unknown tag 'vendor-missing'") && message.includes('vendor-chip')
+		),
+		JSON.stringify(vendorMissingMessages)
+	);
+
+	// 热更新：后续推送的公共属性应参与属性校验，不能沿用启动时的快照
+	client.notify('velo/updateCustomData', {
+		configs: [
+			vendorConfig,
+			{
+				version: 1,
+				common: {
+					attributes: [{ name: 'vendor-mode', type: 'enum', values: ['light', 'dark'] }],
+				},
+			},
+		],
+	});
+	await new Promise(resolveWait => setTimeout(resolveWait, 400));
+	client.open(vendorHotUri);
+	const vendorHotMessages = (await client.diagnostics(vendorHotUri)).map(diagnostic => diagnostic.message);
+	check(
+		'厂商公共属性热更新后生效',
+		!vendorHotMessages.some(message => message.includes("Unknown attribute 'vendor-mode'")),
+		JSON.stringify(vendorHotMessages)
+	);
+
+	const builtinAttrHover = await client.hover(attributeHoverUri, 'type="horizontal"', 2);
+	const builtinAttrValue = builtinAttrHover?.contents?.value ?? '';
+	check(
+		'内置组件属性 hover 展示类型与可选值',
+		builtinAttrValue.includes('enum') &&
+			builtinAttrValue.includes('horizontal') &&
+			builtinAttrValue.includes('circular'),
+		builtinAttrValue
+	);
+	const vendorAttrHover = await client.hover(vendorUri, 'level=""', 2);
+	const vendorAttrValue = vendorAttrHover?.contents?.value ?? '';
+	check(
+		'厂商组件属性 hover 展示类型与可选值',
+		vendorAttrValue.includes('enum') && vendorAttrValue.includes('low') && vendorAttrValue.includes('high'),
+		vendorAttrValue
+	);
+	const commonAttrHover = await client.hover(vendorHotUri, 'vendor-mode="dark"', 3);
+	const commonAttrValue = commonAttrHover?.contents?.value ?? '';
+	check(
+		'厂商公共属性 hover 展示可选值',
+		commonAttrValue.includes('vendor-mode') &&
+			commonAttrValue.includes('light') &&
+			commonAttrValue.includes('dark'),
+		commonAttrValue
 	);
 
 	if (failures.length) {

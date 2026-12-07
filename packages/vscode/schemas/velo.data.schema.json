@@ -1,0 +1,200 @@
+{
+	"$schema": "http://json-schema.org/draft-07/schema#",
+	"$id": "https://velo.dev/schemas/velo.data.schema.json",
+	"title": "Velo 快应用厂商私有扩展数据",
+	"description": "声明厂商私有扩展组件的属性、事件、样式、方法，以及公共属性与脚本侧生命周期 / 实例 API。放在工作区 .velo/ 目录或命名为 *.velo.json 时会被 Velo 自动加载；也可通过 velo.customData 设置指定路径。",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"$schema": {
+			"type": "string",
+			"description": "指向本 JSON Schema 的地址，用于编辑器校验。"
+		},
+		"version": {
+			"type": "number",
+			"description": "配置格式版本，目前固定为 1。"
+		},
+		"common": {
+			"$ref": "#/definitions/common"
+		},
+		"components": {
+			"type": "array",
+			"description": "自定义组件列表，同名组件会与内置组件做字段级合并。",
+			"items": {
+				"$ref": "#/definitions/component"
+			}
+		}
+	},
+	"definitions": {
+		"valueType": {
+			"type": "string",
+			"description": "取值类型。",
+			"enum": ["string", "number", "boolean", "array", "object", "function", "enum"]
+		},
+		"attribute": {
+			"type": "object",
+			"description": "组件属性。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "属性名，如 level。" },
+				"description": { "type": "string", "description": "属性说明，支持 Markdown。" },
+				"type": { "$ref": "#/definitions/valueType" },
+				"values": {
+					"type": "array",
+					"description": "type 为 enum 时的候选值，用于值补全。",
+					"items": { "type": "string" }
+				},
+				"default": { "type": "string", "description": "默认值说明。" },
+				"required": { "type": "boolean", "description": "是否为必填属性。" }
+			}
+		},
+		"event": {
+			"type": "object",
+			"description": "组件事件，模板中可用 onclick / @click 两种写法绑定。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "事件名，不含 on 前缀，如 change。" },
+				"description": { "type": "string", "description": "事件说明。" },
+				"params": { "type": "string", "description": "回调参数类型说明，如 TouchEvent。" }
+			}
+		},
+		"style": {
+			"type": "object",
+			"description": "组件私有样式属性。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "样式属性名，如 glow。" },
+				"description": { "type": "string", "description": "样式说明。" },
+				"type": { "$ref": "#/definitions/valueType" },
+				"values": {
+					"type": "array",
+					"description": "枚举候选值。",
+					"items": { "type": "string" }
+				},
+				"default": { "type": "string", "description": "默认值说明。" }
+			}
+		},
+		"methodParam": {
+			"type": "object",
+			"description": "组件方法参数。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "参数名。" },
+				"type": { "type": "string", "description": "参数类型，如 number。" },
+				"optional": { "type": "boolean", "description": "是否可选。" }
+			}
+		},
+		"method": {
+			"type": "object",
+			"description": "组件方法，通过 this.$element('id').method() 调用。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "方法名。" },
+				"description": { "type": "string", "description": "方法说明。" },
+				"params": {
+					"type": "array",
+					"description": "方法参数列表。",
+					"items": { "$ref": "#/definitions/methodParam" }
+				},
+				"returns": { "type": "string", "description": "返回值类型说明。" }
+			}
+		},
+		"lifecycle": {
+			"type": "object",
+			"description": "厂商自定义生命周期，写在 export default 顶层。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "生命周期方法名，如 onVendorReady。" },
+				"description": { "type": "string", "description": "生命周期说明。" },
+				"signature": { "type": "string", "description": "签名说明，如 onVendorReady(query?: object)。" },
+				"target": {
+					"type": "string",
+					"description": "生效范围：page（页面，默认）、app（应用）、both（两者）。",
+					"enum": ["page", "app", "both"]
+				}
+			}
+		},
+		"api": {
+			"type": "object",
+			"description": "脚本侧实例 API，挂在 this 上参与补全与 hover。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "成员名，如 $vendor。" },
+				"kind": {
+					"type": "string",
+					"description": "成员类型，默认 method。",
+					"enum": ["property", "method"]
+				},
+				"signature": { "type": "string", "description": "签名说明，method 缺省为 name()。" },
+				"description": { "type": "string", "description": "成员说明。" },
+				"since": { "type": "string", "description": "支持的版本，如 1010+。" }
+			}
+		},
+		"common": {
+			"type": "object",
+			"description": "所有组件共用的扩展数据，与内置公共数据按名称合并。",
+			"additionalProperties": false,
+			"properties": {
+				"attributes": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/attribute" }
+				},
+				"events": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/event" }
+				},
+				"styles": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/style" }
+				},
+				"methods": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/method" }
+				},
+				"lifecycles": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/lifecycle" }
+				},
+				"apis": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/api" }
+				}
+			}
+		},
+		"component": {
+			"type": "object",
+			"description": "自定义组件。",
+			"required": ["name"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "type": "string", "description": "标签名，如 vendor-chip。" },
+				"description": { "type": "string", "description": "组件说明，用于标签补全与 hover。" },
+				"uri": { "type": "string", "description": "文档地址，hover 中展示跳转链接。" },
+				"extends": { "type": "string", "description": "继承的内置或自定义组件名，复用其私有样式。" },
+				"attributes": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/attribute" }
+				},
+				"events": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/event" }
+				},
+				"styles": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/style" }
+				},
+				"methods": {
+					"type": "array",
+					"items": { "$ref": "#/definitions/method" }
+				}
+			}
+		}
+	}
+}

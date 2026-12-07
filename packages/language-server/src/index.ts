@@ -15,6 +15,7 @@ import {
 	updateDiagnosticSettings,
 	withCssPropertyDefaults,
 	withTagAutoClose,
+	updateCustomData,
 } from '@velo/language-service';
 import type * as ts from 'typescript';
 import { create as createCssService } from 'volar-service-css';
@@ -26,7 +27,23 @@ const server = createServer(connection);
 
 connection.listen();
 
+// 厂商私有扩展数据热更新：客户端解析配置文件后推送结果，刷新已打开文档的诊断。
+// LSP 通知的 params 必须是对象：数组会被当作位置参数拆开。
+connection.onNotification('velo/updateCustomData', (message: { configs?: unknown }) => {
+	const configs = Array.isArray(message?.configs) ? message.configs : [];
+	updateCustomData(configs);
+	try {
+		void Promise.resolve(server.languageFeatures.requestRefresh(true)).catch(() => undefined);
+	} catch {
+		// 初始化尚未完成时忽略
+	}
+});
+
 connection.onInitialize((params) => {
+	// 启动时的厂商私有数据随初始化参数传入，保证首个补全请求即可用
+	const vendorConfigs = (params.initializationOptions as { velo?: { customData?: unknown } } | undefined)
+		?.velo?.customData;
+	updateCustomData(Array.isArray(vendorConfigs) ? vendorConfigs : []);
 	void refreshSettings();
 	const tsdk = loadTsdk(params);
 	const languagePlugins = [createUxLanguagePlugin()];

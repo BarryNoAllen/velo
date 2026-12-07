@@ -54,7 +54,7 @@ export function createEmptyAttributePlugin(): LanguageServicePlugin {
 									end: document.positionAt(attr.end),
 								},
 								// 与 HTMLHint 的 attr-value-not-empty 规则保持一致的英文文案
-								message: `The attribute [ ${attr.name} ] must have a value.`,
+								message: `Attribute '${attr.name}' must have a value.`,
 								severity: DiagnosticSeverity.Error,
 								source: 'velo-quickapp',
 							});

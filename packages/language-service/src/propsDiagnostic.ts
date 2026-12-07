@@ -1,7 +1,11 @@
 import type { LanguageServicePlugin } from '@volar/language-service';
 import { isDiagnosticEnabled } from './config';
+import { findMatching, skipString } from './scan';
 import type { Diagnostic } from 'vscode-languageserver-types';
 import { DiagnosticSeverity } from 'vscode-languageserver-types';
+
+// 扫描工具统一由 scan.ts 实现，这里保持原有导出位置供其他脚本解析模块复用
+export { findMatching, skipString } from './scan';
 
 /** props 支持的类型构造函数 */
 const PROP_TYPES = new Set(['String', 'Number', 'Boolean', 'Function', 'Object', 'Array']);
@@ -386,65 +390,4 @@ function pushEntry(text: string, segmentStart: number, segmentEnd: number, entri
 	});
 }
 
-/** 找到与 start 处括号配对的结束位置 */
-export function findMatching(text: string, start: number): number {
-	const open = text[start];
-	const close = open === '{' ? '}' : open === '[' ? ']' : open === '(' ? ')' : '';
-	if (!close) {
-		return -1;
-	}
-	let depth = 0;
-	for (let i = start; i < text.length; i++) {
-		const char = text[i];
-		if (char === '"' || char === "'" || char === '`') {
-			i = skipString(text, i) - 1;
-			continue;
-		}
-		if (char === '/' && text[i + 1] === '/') {
-			const lineEnd = text.indexOf('\n', i);
-			if (lineEnd < 0) {
-				return -1;
-			}
-			i = lineEnd;
-			continue;
-		}
-		if (char === '/' && text[i + 1] === '*') {
-			const end = text.indexOf('*/', i + 2);
-			if (end < 0) {
-				return -1;
-			}
-			i = end + 1;
-			continue;
-		}
-		if (char === open) {
-			depth++;
-		} else if (char === close) {
-			depth--;
-			if (depth === 0) {
-				return i;
-			}
-		}
-	}
-	return -1;
-}
 
-/** 跳过字符串，返回结束引号之后的位置；未闭合的行内字符串停在换行前 */
-export function skipString(text: string, start: number): number {
-	const quote = text[start];
-	let i = start + 1;
-	while (i < text.length) {
-		const char = text[i];
-		if (char === '\\') {
-			i += 2;
-			continue;
-		}
-		if (char === quote) {
-			return i + 1;
-		}
-		if (quote !== '`' && char === '\n') {
-			return i;
-		}
-		i++;
-	}
-	return i;
-}

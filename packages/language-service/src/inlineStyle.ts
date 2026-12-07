@@ -1,7 +1,8 @@
 import type { LanguageServicePlugin } from '@volar/language-service';
-import type { Color, ColorInformation, ColorPresentation, CompletionItem } from 'vscode-languageserver-types';
+import type { Color, ColorInformation, ColorPresentation, CompletionItem, Diagnostic } from 'vscode-languageserver-types';
 import {
 	CompletionItemKind,
+	DiagnosticSeverity,
 	InsertTextFormat,
 	MarkupKind,
 	TextEdit,
@@ -10,6 +11,8 @@ import { commonData, componentMap, getComponentStyles } from './data';
 import type { StyleData } from './data';
 import { parseTemplateTags } from './templateText';
 import { buildPropertySnippet } from './styleSnippet';
+import { isDiagnosticEnabled } from './config';
+import { createStyleIndex, findInvalidValue, formatComponentList } from './cssDiagnostic';
 
 interface StyleContext {
 	/** style 属性值的起始偏移 */
@@ -28,6 +31,10 @@ export function createInlineStylePlugin(): LanguageServicePlugin {
 		capabilities: {
 			completionProvider: {},
 			colorProvider: true,
+			diagnosticProvider: {
+				interFileDependencies: false,
+				workspaceDiagnostics: false,
+			},
 		},
 		create(_context) {
 			return {
@@ -54,6 +61,55 @@ export function createInlineStylePlugin(): LanguageServicePlugin {
 					}
 					// 逐字输入时持续刷新提示
 					return { isIncomplete: true, items };
+				},
+
+				provideDiagnostics(document) {
+					if (document.languageId !== 'html' || !isDiagnosticEnabled('style')) {
+						return undefined;
+					}
+					const text = document.getText();
+					const diagnostics: Diagnostic[] = [];
+					const { owners } = createStyleIndex();
+					const report = (start: number, end: number, message: string) => {
+						diagnostics.push({
+							range: { start: document.positionAt(start), end: document.positionAt(end) },
+							message,
+							severity: DiagnosticSeverity.Warning,
+							source: 'velo-quickapp',
+						});
+					};
+
+					for (const tag of parseTemplateTags(text)) {
+						if (tag.closing) {
+							continue;
+						}
+						const tagName = tag.name.toLowerCase();
+						const known = componentMap.has(tagName);
+						const styles = new Map<string, StyleData>();
+						for (const style of supportedStyles(tagName)) {
+							const name = style.name.toLowerCase();
+							if (!styles.has(name)) {
+								styles.set(name, style);
+							}
+						}
+						for (const attribute of tag.attributes) {
+							if (attribute.name.toLowerCase() !== 'style' || attribute.valueStart === undefined) {
+								continue;
+							}
+							const value = text.slice(attribute.valueStart, attribute.valueEnd ?? attribute.valueStart);
+							// 含动态绑定的内联样式无法静态校验
+							if (value.includes('{{')) {
+								continue;
+							}
+							checkInlineDeclarations(attribute.valueStart, value, report, {
+								styles,
+								owners,
+								tagName,
+								known,
+							});
+						}
+					}
+					return diagnostics.length ? diagnostics : undefined;
 				},
 
 				provideDocumentColors(document) {
@@ -287,4 +343,84 @@ function toHexColor(color: Color): string {
 			.padStart(2, '0');
 	const base = `#${toByte(color.red)}${toByte(color.green)}${toByte(color.blue)}`;
 	return color.alpha < 1 ? base + toByte(color.alpha) : base;
+}
+
+interface InlineCheckContext {
+	/** 当前组件可用的样式（公共 + 组件私有） */
+	styles: Map<string, StyleData>;
+	/** 属性名（小写）→ 支持该属性的内置组件 */
+	owners: Map<string, string[]>;
+	tagName: string;
+	/** 是否为内置组件；自定义组件的私有样式未知 */
+	known: boolean;
+}
+
+/** 解析 `style="a: b; c: d"` 并逐条校验 */
+function checkInlineDeclarations(
+	valueStart: number,
+	value: string,
+	report: (start: number, end: number, message: string) => void,
+	context: InlineCheckContext
+): void {
+	let segmentStart = 0;
+	for (let i = 0; i <= value.length; i++) {
+		if (i < value.length && value[i] !== ';') {
+			continue;
+		}
+		const segment = value.slice(segmentStart, i);
+		const colon = segment.indexOf(':');
+		if (colon >= 0) {
+			const rawName = segment.slice(0, colon);
+			const name = rawName.trim();
+			if (name) {
+				const nameStart = valueStart + segmentStart + (rawName.length - rawName.trimStart().length);
+				checkInlineProperty(
+					name,
+					segment.slice(colon + 1),
+					nameStart,
+					valueStart + segmentStart + colon + 1,
+					report,
+					context
+				);
+			}
+		}
+		segmentStart = i + 1;
+	}
+}
+
+function checkInlineProperty(
+	name: string,
+	rawValue: string,
+	nameStart: number,
+	valueStart: number,
+	report: (start: number, end: number, message: string) => void,
+	context: InlineCheckContext
+): void {
+	const lower = name.toLowerCase();
+	if (lower.startsWith('--') || !/^-?[a-zA-Z][\w-]*$/.test(lower)) {
+		return;
+	}
+	const style = context.styles.get(lower);
+	if (!style) {
+		const owners = context.owners.get(lower);
+		if (owners) {
+			// 自定义组件的内部样式未知，只有内置组件才提示归属错误
+			if (context.known) {
+				report(
+					nameStart,
+					nameStart + name.length,
+					`Style property '${name}' is only supported by ${formatComponentList(owners)}, not by <${context.tagName}>.`
+				);
+			}
+		} else {
+			report(nameStart, nameStart + name.length, `Unknown style property '${name}'.`);
+		}
+		return;
+	}
+	const raw = rawValue.trim();
+	const invalid = findInvalidValue(raw, style);
+	if (invalid) {
+		const offset = valueStart + (rawValue.length - rawValue.trimStart().length);
+		report(offset, offset + raw.length, `Invalid value '${invalid}' for '${name}'.`);
+	}
 }

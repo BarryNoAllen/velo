@@ -3,13 +3,13 @@ import type { Diagnostic } from 'vscode-languageserver-types';
 import { DiagnosticSeverity } from 'vscode-languageserver-types';
 import { URI } from 'vscode-uri';
 import { parseUxBlocks } from '@velo/language-core';
-import { commonData } from './data';
+import { commonData, componentMap, components, getComponentStyles } from './data';
 import type { StyleData } from './data';
-import { supportedStyles } from './inlineStyle';
 import { parseTemplateTags } from './templateText';
 import { isDiagnosticEnabled } from './config';
-import { parseCssDeclarations, parseCssRules, parseSelectorList } from './cssText';
+import { isStyleLanguage, parseCssBlockDeclarations, stripCssComments } from './cssText';
 import type { CssDeclaration } from './cssText';
+import { findMatchingBrace, skipString } from './scan';
 
 interface CssDocument {
 	uri: string;
@@ -17,9 +17,20 @@ interface CssDocument {
 	positionAt(offset: number): { line: number; character: number };
 }
 
+/** 一个样式规则；SCSS / Less 的嵌套已展开为完整选择器 */
+interface StyleRuleBlock {
+	/** 完整选择器列表（父选择器 + 当前选择器） */
+	selectors: string[];
+	/** 原始选择器文本偏移，用于重复选择器诊断 */
+	selectorStart: number;
+	selectorEnd: number;
+	/** 规则体内直属的声明（不含嵌套规则） */
+	declarations: CssDeclaration[];
+}
+
 /**
- * `<style>` 诊断：未知属性、非法枚举值、重复属性与重复选择器。
- * 只处理根 `.ux` 的样式区块，避免影响独立 CSS 文件。
+ * `<style>` 诊断：未知属性、组件不支持的属性、非法枚举值、重复属性与重复选择器。
+ * 只处理根 `.ux` 的样式区块，避免影响独立 CSS 文件；支持 scss / less 嵌套。
  */
 export function createCssDiagnosticPlugin(): LanguageServicePlugin {
 	return {
@@ -39,7 +50,7 @@ export function createCssDiagnosticPlugin(): LanguageServicePlugin {
 
 			return {
 				provideDiagnostics(document) {
-					if (document.languageId !== 'css' || !isDiagnosticEnabled('style')) {
+					if (!isStyleLanguage(document.languageId) || !isDiagnosticEnabled('style')) {
 						return undefined;
 					}
 					const script = context.language.scripts.get(resolveRootUri(document.uri));
@@ -63,15 +74,8 @@ export function createCssDiagnosticPlugin(): LanguageServicePlugin {
 }
 
 function checkCss(document: CssDocument, text: string, rootText: string): Diagnostic[] {
-	const allowed = allowedStyles(rootText);
 	const diagnostics: Diagnostic[] = [];
-	const selectors = new Set<string>();
-
-	const report = (
-		start: number,
-		end: number,
-		message: string
-	) => {
+	const report = (start: number, end: number, message: string) => {
 		diagnostics.push({
 			range: {
 				start: document.positionAt(start),
@@ -83,22 +87,40 @@ function checkCss(document: CssDocument, text: string, rootText: string): Diagno
 		});
 	};
 
-	for (const rule of parseCssRules(text)) {
-		// @ 规则与嵌套规则体不参与属性诊断，也不计入选择器重复
-		if (rule.selector.startsWith('@') || rule.nested) {
-			continue;
-		}
-		for (const selector of parseSelectorList(rule)) {
-			const key = selector.text.replace(/\s+/g, ' ');
-			if (selectors.has(key)) {
-				report(selector.start, selector.end, `Duplicate selector '${selector.text}'.`);
+	const commonNames = new Set(commonData.styles.map(style => style.name.toLowerCase()));
+	const { styles, owners } = createStyleIndex();
+	const templateStyles = templateSupportedStyles(rootText);
+	const classTargets = templateNameTargets(rootText);
+	const seenSelectors = new Set<string>();
+
+	for (const block of collectRuleBlocks(text)) {
+		const targets = new Set<string>();
+		let targetsKnown = true;
+		for (const selector of block.selectors) {
+			const key = selector.replace(/\s+/g, ' ');
+			if (seenSelectors.has(key)) {
+				report(block.selectorStart, block.selectorEnd, `Duplicate selector '${selector}'.`);
 			} else {
-				selectors.add(key);
+				seenSelectors.add(key);
+			}
+
+			const target = selectorTargets(selector, classTargets);
+			if (target) {
+				for (const name of target) {
+					// 自定义组件的样式规则未知，按目标不明处理，避免误报
+					if (componentMap.has(name)) {
+						targets.add(name);
+					} else {
+						targetsKnown = false;
+					}
+				}
+			} else {
+				targetsKnown = false;
 			}
 		}
 
-		const seenProperties = new Map<string, CssDeclaration>();
-		for (const declaration of parseCssDeclarations(text, rule)) {
+		const seenProperties = new Set<string>();
+		for (const declaration of block.declarations) {
 			const name = declaration.name.toLowerCase();
 			if (seenProperties.has(name)) {
 				report(
@@ -107,40 +129,219 @@ function checkCss(document: CssDocument, text: string, rootText: string): Diagno
 					`Duplicate style property '${declaration.name}'.`
 				);
 			} else {
-				seenProperties.set(name, declaration);
+				seenProperties.add(name);
 			}
-			checkProperty(declaration, allowed.get(name), report);
+			checkDeclaration(declaration, name, {
+				commonNames,
+				styles,
+				owners,
+				templateStyles,
+				targets,
+				targetsKnown,
+				report,
+			});
 		}
 	}
 	return diagnostics;
 }
 
-/** 允许的样式：公共样式 ∪ 当前模板使用组件的私有样式 */
-function allowedStyles(rootText: string): Map<string, StyleData> {
-	const styles = new Map<string, StyleData>();
-	const add = (style: StyleData) => {
-		const previous = styles.get(style.name);
-		if (!previous) {
-			styles.set(style.name, {
-				...style,
-				values: style.values ? [...style.values] : undefined,
-			});
-			return;
+/** 解析全部规则（含 scss / less 嵌套与 @media 内部规则） */
+function collectRuleBlocks(
+	text: string,
+	start = 0,
+	end = text.length,
+	parents: string[] = ['']
+): StyleRuleBlock[] {
+	const cleaned = stripCssComments(text);
+	const blocks: StyleRuleBlock[] = [];
+	let segmentStart = start;
+	let i = start;
+	while (i < end) {
+		const char = cleaned[i];
+		if (char === '"' || char === "'") {
+			i = skipString(cleaned, i);
+			continue;
 		}
-		if (!previous.values && !style.values) {
+		if (char === ';') {
+			segmentStart = i + 1;
+			i++;
+			continue;
+		}
+		if (char !== '{') {
+			i++;
+			continue;
+		}
+
+		const close = findMatchingBrace(cleaned, i);
+		const bodyEnd = close < 0 ? end : Math.min(close, end);
+		const rawSelector = cleaned.slice(segmentStart, i);
+		const selector = rawSelector.trim();
+		if (selector.startsWith('@')) {
+			// @media / @supports 等：内部规则沿用父选择器；@keyframes 内部不是组件规则，跳过
+			if (!/^@(-\w+-)?keyframes\b/i.test(selector)) {
+				blocks.push(...collectRuleBlocks(text, i + 1, bodyEnd, parents));
+			}
+		} else if (selector) {
+			const selectors = composeSelectors(parents, selector);
+			const leading = rawSelector.length - rawSelector.trimStart().length;
+			blocks.push({
+				selectors,
+				selectorStart: segmentStart + leading,
+				selectorEnd: segmentStart + leading + selector.length,
+				declarations: parseCssBlockDeclarations(text, i + 1, bodyEnd),
+			});
+			blocks.push(...collectRuleBlocks(text, i + 1, bodyEnd, selectors));
+		}
+
+		i = close < 0 ? end : close + 1;
+		segmentStart = i;
+	}
+	return blocks;
+}
+
+/** 把嵌套选择器展开成完整选择器（支持 `&`） */
+function composeSelectors(parents: string[], selectorText: string): string[] {
+	const parts = splitTopLevelCommas(selectorText);
+	const result: string[] = [];
+	for (const parent of parents) {
+		for (const part of parts) {
+			result.push(
+				part.includes('&')
+					? part.replace(/&/g, parent).trim()
+					: parent
+						? `${parent} ${part}`
+						: part
+			);
+		}
+	}
+	return result;
+}
+
+/** 按顶层逗号切分选择器文本 */
+function splitTopLevelCommas(text: string): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	let depth = 0;
+	for (let i = 0; i <= text.length; i++) {
+		const char = i === text.length ? ',' : text[i];
+		if (char === '(' || char === '[') {
+			depth++;
+		} else if (char === ')' || char === ']') {
+			depth = Math.max(0, depth - 1);
+		}
+		if (char === ',' && depth === 0) {
+			const part = text.slice(start, i).trim();
+			if (part) {
+				parts.push(part);
+			}
+			start = i + 1;
+		}
+	}
+	return parts;
+}
+
+/**
+ * 选择器最终作用的组件：
+ * - 标签选择器直接取标签名（`text` / `div.foo` / `div text`）；
+ * - class / id 选择器按模板里的使用位置反查。
+ * 无法确定时返回 undefined，只做全局属性校验。
+ */
+function selectorTargets(selector: string, classTargets: Map<string, Set<string>>): string[] | undefined {
+	const compounds = selector.split(/[\s>+~]+/).filter(Boolean);
+	const last = compounds[compounds.length - 1]?.replace(/\([^)]*\)/g, '');
+	if (!last) {
+		return undefined;
+	}
+	const tag = /^([a-zA-Z][\w-]*)/.exec(last)?.[1]?.toLowerCase();
+	if (tag) {
+		return componentMap.has(tag) ? [tag] : undefined;
+	}
+
+	const tags = new Set<string>();
+	for (const match of last.matchAll(/\.([\w-]+)/g)) {
+		for (const name of classTargets.get(match[1]) ?? []) {
+			tags.add(name);
+		}
+	}
+	for (const match of last.matchAll(/#([\w-]+)/g)) {
+		for (const name of classTargets.get(`#${match[1]}`) ?? []) {
+			tags.add(name);
+		}
+	}
+	return tags.size ? [...tags] : undefined;
+}
+
+/** 模板中 class / id 分别被哪些组件使用 */
+function templateNameTargets(rootText: string): Map<string, Set<string>> {
+	const map = new Map<string, Set<string>>();
+	const template = parseUxBlocks(rootText).find(block => block.tag === 'template');
+	if (!template) {
+		return map;
+	}
+	const content = rootText.slice(template.contentStart, template.contentEnd);
+	for (const tag of parseTemplateTags(content)) {
+		if (tag.closing) {
+			continue;
+		}
+		const tagName = tag.name.toLowerCase();
+		for (const attribute of tag.attributes) {
+			const key = attribute.name.toLowerCase();
+			if ((key !== 'class' && key !== 'id') || attribute.valueStart === undefined) {
+				continue;
+			}
+			const value = content.slice(attribute.valueStart, attribute.valueEnd ?? attribute.valueStart);
+			if (value.includes('{{')) {
+				continue;
+			}
+			for (const token of value.split(/\s+/)) {
+				if (!token) {
+					continue;
+				}
+				const name = key === 'class' ? token : `#${token}`;
+				const set = map.get(name) ?? new Set<string>();
+				set.add(tagName);
+				map.set(name, set);
+			}
+		}
+	}
+	return map;
+}
+
+/** 全局样式索引：属性定义（含枚举值）与支持该属性的组件 */
+export function createStyleIndex(): { styles: Map<string, StyleData>; owners: Map<string, string[]> } {
+	const styles = new Map<string, StyleData>();
+	const owners = new Map<string, string[]>();
+	const addStyle = (style: StyleData) => {
+		const name = style.name.toLowerCase();
+		const previous = styles.get(name);
+		if (!previous) {
+			styles.set(name, { ...style, values: style.values ? [...style.values] : undefined });
 			return;
 		}
 		const values = [...new Set([...(previous.values ?? []), ...(style.values ?? [])])];
-		styles.set(style.name, {
-			...previous,
-			values: values.length ? values : undefined,
-			default: previous.default === style.default ? previous.default : undefined,
-		});
+		styles.set(name, { ...previous, values: values.length ? values : undefined });
 	};
-	for (const style of commonData.styles) {
-		add(style);
-	}
 
+	for (const style of commonData.styles) {
+		addStyle(style);
+	}
+	for (const component of components) {
+		for (const style of getComponentStyles(component)) {
+			addStyle(style);
+			const name = style.name.toLowerCase();
+			const list = owners.get(name) ?? [];
+			if (!list.includes(component.name)) {
+				list.push(component.name);
+			}
+			owners.set(name, list);
+		}
+	}
+	return { styles, owners };
+}
+
+/** 公共样式 ∪ 模板中实际使用组件的私有样式，用于无法确定目标组件时的兜底 */
+function templateSupportedStyles(rootText: string): Set<string> {
+	const names = new Set(commonData.styles.map(style => style.name.toLowerCase()));
 	const template = parseUxBlocks(rootText).find(block => block.tag === 'template');
 	if (template) {
 		const content = rootText.slice(template.contentStart, template.contentEnd);
@@ -154,44 +355,92 @@ function allowedStyles(rootText: string): Map<string, StyleData> {
 				continue;
 			}
 			seen.add(name);
-			for (const style of supportedStyles(name)) {
-				add(style);
+			for (const style of getComponentStyles(componentMap.get(name))) {
+				names.add(style.name.toLowerCase());
 			}
 		}
 	}
-	return styles;
+	return names;
 }
 
-function checkProperty(
+export function componentSupportsStyle(tag: string, name: string): boolean {
+	return getComponentStyles(componentMap.get(tag)).some(style => style.name.toLowerCase() === name);
+}
+
+/** 组件名列表 → `<text>, <input>`，过多时截断 */
+export function formatComponentList(names: string[]): string {
+	const shown = names.slice(0, 3).map(name => `<${name}>`).join(', ');
+	return names.length > 3 ? `${shown} 等` : shown;
+}
+
+interface CheckContext {
+	commonNames: Set<string>;
+	styles: Map<string, StyleData>;
+	owners: Map<string, string[]>;
+	templateStyles: Set<string>;
+	targets: Set<string>;
+	targetsKnown: boolean;
+	report: (start: number, end: number, message: string) => void;
+}
+
+function checkDeclaration(declaration: CssDeclaration, name: string, context: CheckContext): void {
+	if (name.startsWith('--') || !/^-?[a-zA-Z][\w-]*$/.test(name)) {
+		return;
+	}
+	const { report } = context;
+
+	if (!context.commonNames.has(name)) {
+		if (context.targetsKnown && context.targets.size) {
+			const supported = [...context.targets].some(tag => componentSupportsStyle(tag, name));
+			if (!supported) {
+				const owners = context.owners.get(name);
+				if (!owners) {
+					report(declaration.nameStart, declaration.nameEnd, `Unknown style property '${declaration.name}'.`);
+				} else {
+					report(
+						declaration.nameStart,
+						declaration.nameEnd,
+						`Style property '${declaration.name}' is only supported by ${formatComponentList(owners)}, not by ${formatComponentList([...context.targets])}.`
+					);
+				}
+				return;
+			}
+		} else if (!context.templateStyles.has(name)) {
+			report(declaration.nameStart, declaration.nameEnd, `Unknown style property '${declaration.name}'.`);
+			return;
+		}
+	}
+
+	checkValue(declaration, context.styles.get(name), report);
+}
+
+function checkValue(
 	declaration: CssDeclaration,
 	style: StyleData | undefined,
 	report: (start: number, end: number, message: string) => void
 ): void {
-	const name = declaration.name.toLowerCase();
-	if (name.startsWith('--') || !/^-?[a-zA-Z][\w-]*$/.test(name)) {
+	const raw = findInvalidValue(declaration.value, style);
+	if (!raw) {
 		return;
 	}
-	if (!style) {
-		report(declaration.nameStart, declaration.nameEnd, `Unknown style property '${declaration.name}'.`);
-		return;
+	report(declaration.valueStart, declaration.valueEnd, `Invalid value '${raw}' for '${declaration.name}'.`);
+}
+
+/** 返回不合法的枚举值；合法或无法判定时返回 undefined */
+export function findInvalidValue(value: string, style: StyleData | undefined): string | undefined {
+	if (!style?.values?.length) {
+		return undefined;
 	}
-	if (!style.values?.length) {
-		return;
-	}
-	const raw = declaration.value.replace(/!\s*important\s*$/i, '').trim();
+	const raw = value.replace(/!\s*important\s*$/i, '').trim();
 	// 只校验单一枚举值，跳过函数、变量、动态值与多值
 	if (!raw || /\s/.test(raw) || /["'()/{}\\]/.test(raw) || raw.includes('{{')) {
-		return;
+		return undefined;
 	}
 	if (!/^-?[a-zA-Z][a-zA-Z-]*$/.test(raw)) {
-		return;
+		return undefined;
 	}
-	if (style.values.some(value => value.toLowerCase() === raw.toLowerCase())) {
-		return;
+	if (style.values.some(item => item.toLowerCase() === raw.toLowerCase())) {
+		return undefined;
 	}
-	report(
-		declaration.valueStart,
-		declaration.valueEnd,
-		`Invalid value '${raw}' for '${declaration.name}'.`
-	);
+	return raw;
 }

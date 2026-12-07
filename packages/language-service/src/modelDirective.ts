@@ -47,7 +47,7 @@ export function createModelDirectivePlugin(): LanguageServicePlugin {
 									start: document.positionAt(start),
 									end: document.positionAt(end),
 								},
-								message: `The value of '${attr.name}' must be a single dynamic expression such as '{{ value }}'.`,
+								message: `'${attr.name}' must be a single expression like '{{ value }}'.`,
 								severity: DiagnosticSeverity.Warning,
 								source: 'velo-quickapp',
 							});

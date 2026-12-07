@@ -89,7 +89,7 @@ function checkDuplicateIds(
 				start: document.positionAt(start),
 				end: document.positionAt(start + name.length),
 			},
-			message: `Duplicate id '${name}'. Ids must be unique within a component.`,
+			message: `Duplicate id '${name}'.`,
 			severity: DiagnosticSeverity.Warning,
 			source: 'velo-quickapp',
 		});

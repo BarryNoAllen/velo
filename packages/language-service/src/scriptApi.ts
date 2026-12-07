@@ -8,8 +8,10 @@ import type { MethodData, MethodParamData } from './data';
 import type { ComponentField } from './templateExpression';
 import { extractComponentFields, collectFieldOccurrences } from './templateExpression';
 import { offsetToPosition, parseTemplateTags } from './templateText';
-import { APP_APIS, APP_LIFECYCLE_METHODS, EVENT_OBJECT_APIS, INSTANCE_APIS, LIFECYCLE_METHODS, PAGE_APIS, PAGE_METHOD_PARAMS } from './scriptData';
+import { findMatchingBrace, findMatchingParen, skipString } from './scan';
+import { APP_APIS, EVENT_OBJECT_APIS, PAGE_APIS, PAGE_METHOD_PARAMS } from './scriptData';
 import type { ScriptEntry } from './scriptData';
+import { getInstanceApis, getLifecycleMethods } from './customData';
 
 /** 当前光标所处的成员访问上下文 */
 interface MemberContext {
@@ -100,6 +102,8 @@ export function createScriptApiPlugin(): LanguageServicePlugin {
 			};
 
 			return {
+				// 必须标记为 additional：否则 Volar 会把它当成当前文档的主补全插件，
+				// 后续 TypeScript 插件的同名请求会被跳过，导致丢失 TS 补全。
 				isAdditionalCompletion: true,
 
 				provideCompletionItems(document, position) {
@@ -114,6 +118,7 @@ export function createScriptApiPlugin(): LanguageServicePlugin {
 					if (elementArgument) {
 						return completeElementIds(
 							document,
+							text,
 							resolved.rootText,
 							offset,
 							elementArgument.prefixStart,
@@ -195,7 +200,7 @@ export function createScriptApiPlugin(): LanguageServicePlugin {
 							const sectionLabel = SECTION_LABELS[field.section] ?? field.section;
 							return hoverMarkdown(`**${field.name}** · 来自组件 \`${sectionLabel}\``);
 						}
-						const api = INSTANCE_APIS.find(item => item.name === word.name);
+						const api = getInstanceApis().find(item => item.name === word.name);
 						if (api) {
 							return hoverMarkdown(apiMarkdown(api));
 						}
@@ -557,7 +562,7 @@ function signatureInfo(rootText: string, call: CallContext): SignatureInfo | und
 			markdown: methodMarkdown(method),
 		};
 	}
-	const entries = call.owner === 'this' ? INSTANCE_APIS : call.owner === 'app' ? APP_APIS : PAGE_APIS;
+	const entries = call.owner === 'this' ? getInstanceApis() : call.owner === 'app' ? APP_APIS : PAGE_APIS;
 	const entry = entries.find(item => item.name === call.methodName && item.kind === 'method');
 	if (!entry) {
 		if (call.owner === 'this') {
@@ -636,9 +641,9 @@ function skipQuoted(text: string, start: number): number {
 	return text.length;
 }
 
-/** app.ux 使用应用生命周期，其它页面使用页面生命周期 */
+/** app.ux 使用应用生命周期，其它页面使用页面生命周期（均包含厂商自定义生命周期） */
 function lifecycleMethodsFor(rootUri: { path: string }): ScriptEntry[] {
-	return /(?:^|[\\/])app\.ux$/i.test(rootUri.path) ? APP_LIFECYCLE_METHODS : LIFECYCLE_METHODS;
+	return getLifecycleMethods(/(?:^|[\\/])app\.ux$/i.test(rootUri.path));
 }
 
 /** 从签名中拆出参数片段，用于高亮当前参数 */
@@ -666,9 +671,9 @@ function completeMember(
 		const fieldItems = extractComponentFields(rootText)
 			.filter(field => !member.prefix || field.name.startsWith(member.prefix))
 			.map(field => fieldItem(document, field, offset - member.prefix.length, offset));
-		const apiItems = INSTANCE_APIS.filter(item => !member.prefix || item.name.startsWith(member.prefix)).map(item =>
-			apiItem(document, item, offset - member.prefix.length, offset)
-		);
+		const apiItems = getInstanceApis()
+			.filter(item => !member.prefix || item.name.startsWith(member.prefix))
+			.map(item => apiItem(document, item, offset - member.prefix.length, offset));
 		const items = [...fieldItems, ...apiItems];
 		return items.length ? { isIncomplete: true, items } : undefined;
 	}
@@ -685,7 +690,14 @@ function completeMember(
 	return items.length ? { isIncomplete: true, items } : undefined;
 }
 
-/** `$element('id').` 后补全组件方法 */
+/** 异步钩子参数名，按快应用约定固定回调形参 */
+const HOOK_PARAMS: Record<string, string> = {
+	success: 'res',
+	fail: 'errorCode, errorData',
+	complete: '',
+};
+
+/** `$element('id').` 后补全组件方法，并按参数形态生成调用片段 */
 function completeElementMethods(
 	document: { positionAt(offset: number): { line: number; character: number } },
 	rootText: string,
@@ -694,25 +706,43 @@ function completeElementMethods(
 ) {
 	const items = elementMethods(rootText, member.elementId ?? '')
 		.filter(method => !member.prefix || method.name.startsWith(member.prefix))
-		.map(method => ({
-			label: method.name,
-			kind: CompletionItemKind.Method,
-			detail: '组件方法',
-			filterText: method.name,
-			sortText: '0_' + method.name,
-			documentation: {
-				kind: MarkupKind.Markdown,
-				value: methodMarkdown(method),
-			},
-			textEdit: {
-				range: {
-					start: document.positionAt(offset - member.prefix.length),
-					end: document.positionAt(offset),
+		.map(method => {
+			const params = method.params ?? [];
+			const hooks = params.filter(param => HOOK_PARAMS[param.name] !== undefined);
+			let newText: string;
+			if (hooks.length) {
+				// 带异步钩子的对象参数：直接展开箭头函数钩子，光标落在第一个回调体内
+				const lines = hooks.map((hook, index) => {
+					const body = index === 0 ? '\t\t$0\n' : '';
+					return `\t${hook.name}: (${HOOK_PARAMS[hook.name]}) => {\n${body}\t},`;
+				});
+				newText = `${method.name}({\n${lines.join('\n')}\n})`;
+			} else if (params.length) {
+				// 只有普通参数：补全括号，光标停在括号内
+				newText = `${method.name}($0)`;
+			} else {
+				newText = `${method.name}()`;
+			}
+			return {
+				label: method.name,
+				kind: CompletionItemKind.Method,
+				detail: '组件方法',
+				filterText: method.name,
+				sortText: '0_' + method.name,
+				documentation: {
+					kind: MarkupKind.Markdown,
+					value: methodMarkdown(method),
 				},
-				newText: method.name,
-			},
-			insertTextFormat: InsertTextFormat.PlainText,
-		}));
+				textEdit: {
+					range: {
+						start: document.positionAt(offset - member.prefix.length),
+						end: document.positionAt(offset),
+					},
+					newText,
+				},
+				insertTextFormat: InsertTextFormat.Snippet,
+			};
+		});
 	return items.length ? { isIncomplete: true, items } : undefined;
 }
 
@@ -749,8 +779,8 @@ function completeObjectArgument(
 		let newText: string;
 		let kind: CompletionItemKind = CompletionItemKind.Property;
 		if (/function/i.test(type)) {
-			// 统一使用箭头函数写法；回调参数按快应用约定：success(data)、fail(msg, code)、complete()
-			const args = param.name === 'fail' ? 'msg, code' : param.name === 'success' ? 'res' : '';
+			// 统一使用箭头函数写法；回调参数按快应用约定：success(res)、fail(errorCode, errorData)、complete()
+			const args = param.name === 'fail' ? 'errorCode, errorData' : param.name === 'success' ? 'res' : '';
 			newText = `${param.name}: (${args}) => {\n\t$0\n},`;
 		} else if (/string/i.test(type)) {
 			newText = `${param.name}: '$0'`;
@@ -762,7 +792,8 @@ function completeObjectArgument(
 			kind,
 			detail: type ? `参数：${type}` : '参数',
 			filterText: param.name,
-			sortText: '0_' + param.name,
+			// `0~` 前缀标记对象参数补全（Volar 会丢弃 data 等自定义字段），客户端据此隐藏其它服务的噪音
+			sortText: '0~' + param.name,
 			documentation: {
 				kind: MarkupKind.Markdown,
 				value: `\`${call.methodName}\` 的参数。`,
@@ -774,9 +805,10 @@ function completeObjectArgument(
 	return items.length ? { isIncomplete: true, items } : undefined;
 }
 
-/** `$element('` 后补全模板中的 id；未输入引号时自动补一对单引号 */
+/** `$element('` 后补全模板中的 id；未输入引号时自动补一对单引号，选中后光标停在调用末尾 */
 function completeElementIds(
 	document: { positionAt(offset: number): { line: number; character: number } },
+	text: string,
 	rootText: string,
 	offset: number,
 	prefixStart: number,
@@ -784,6 +816,25 @@ function completeElementIds(
 	quote: string
 ) {
 	const importedNames = importedComponentNames(rootText);
+	// 一并吃掉收尾引号与右括号再补回，让光标落在 `this.$element('id')` 末尾，方便继续输入 `.`
+	const rest = text.slice(offset);
+	const lineEnd = rest.search(/\r?\n/);
+	const segment = lineEnd < 0 ? rest : rest.slice(0, lineEnd);
+	let endOffset = offset;
+	let suffix = quote ? `${quote})` : "')";
+	if (quote) {
+		const closeQuote = segment.indexOf(quote);
+		if (closeQuote >= 0) {
+			const closeParen = /^\s*\)/.exec(segment.slice(closeQuote + 1));
+			endOffset = offset + closeQuote + 1 + (closeParen ? closeParen[0].length : 0);
+			suffix = `${quote}${closeParen ? ')' : ''}`;
+		}
+	} else {
+		const closeParen = /^[^)]*\)/.exec(segment);
+		if (closeParen) {
+			endOffset = offset + closeParen[0].length;
+		}
+	}
 	const items = templateIds(rootText)
 		.filter(item => !importedNames.has(item.tag.toLowerCase()) && (!prefix || item.id.startsWith(prefix)))
 		.map(item => ({
@@ -799,9 +850,9 @@ function completeElementIds(
 			textEdit: {
 				range: {
 					start: document.positionAt(prefixStart),
-					end: document.positionAt(offset),
+					end: document.positionAt(endOffset),
 				},
-				newText: quote ? item.id : `'${item.id}'`,
+				newText: quote ? `${item.id}${suffix}` : `'${item.id}${suffix}`,
 			},
 			insertTextFormat: InsertTextFormat.PlainText,
 		}));
@@ -940,55 +991,49 @@ const COMPONENT_SECTIONS: ComponentSection[] = [
 		name: 'data',
 		detail: '数据',
 		description: '声明页面或组件的数据模型，模板可直接使用其中字段。',
-		body: 'data: {\n\t$0\n}',
+		body: 'data: {\n\t$0\n},',
 	},
 	{
 		name: 'public',
 		detail: '公开数据',
 		description: '声明公开数据，父组件可通过 this.$child 访问。',
-		body: 'public: {\n\t$0\n}',
+		body: 'public: {\n\t$0\n},',
 	},
 	{
 		name: 'protected',
 		detail: '保护数据',
 		description: '声明保护数据，仅当前组件及其子组件可访问。',
-		body: 'protected: {\n\t$0\n}',
+		body: 'protected: {\n\t$0\n},',
 	},
 	{
 		name: 'private',
 		detail: '私有数据',
 		description: '声明私有数据，仅当前组件内部可访问。',
-		body: 'private: {\n\t$0\n}',
+		body: 'private: {\n\t$0\n},',
 	},
 	{
 		name: 'props',
 		detail: '组件属性',
 		description: '声明组件对外暴露的属性，可使用数组或带类型校验的对象形式。',
-		body: 'props: {\n\t$0\n}',
+		body: 'props: {\n\t$0\n},',
 	},
 	{
 		name: 'computed',
 		detail: '计算属性',
 		description: '声明计算属性，支持 getter 函数或 `{ get, set }` 配置对象。',
-		body: 'computed: {\n\t$0\n}',
-	},
-	{
-		name: 'methods',
-		detail: '方法',
-		description: '声明页面或组件的方法。',
-		body: 'methods: {\n\t$0\n}',
+		body: 'computed: {\n\t$0\n},',
 	},
 	{
 		name: 'directives',
 		detail: '自定义指令',
 		description: '声明自定义指令（1100+），模板中通过 `dir:name` 使用。',
-		body: 'directives: {\n\t$0\n}',
+		body: 'directives: {\n\t$0\n},',
 	},
 	{
 		name: 'externalClasses',
 		detail: '外部样式类',
 		description: '声明组件外部样式类，模板中通过 `class` 传入。',
-		body: "externalClasses: ['$0']",
+		body: "externalClasses: ['$0'],",
 	},
 ];
 
@@ -1120,9 +1165,12 @@ function apiItem(
 				end: document.positionAt(offset),
 			},
 			// 代码片段中的 $ 需转义，否则 $element 会被当成未知片段变量而插入空字符串
-			newText: isElement ? '\\$element("$0")' : entry.name,
+			newText: isElement ? "\\$element('$0')" : entry.name,
 		},
 		insertTextFormat: isElement ? InsertTextFormat.Snippet : InsertTextFormat.PlainText,
+		// 插入 `$element('')` 后光标虽在引号内，但 VS Code 不会自动重新打开补全列表，
+		// 通过 command 主动触发一次，弹出当前模板中的 id 候选
+		...(isElement ? { command: { title: 'Trigger Suggest', command: 'editor.action.triggerSuggest' } } : {}),
 	};
 }
 
@@ -1279,68 +1327,6 @@ function braceDepth(text: string, open: number, offset: number): number {
 		}
 	}
 	return depth;
-}
-
-function findMatchingBrace(text: string, open: number): number {
-	let depth = 0;
-	for (let i = open; i < text.length; i++) {
-		const c = text[i];
-		if (c === '"' || c === "'" || c === '`') {
-			i = skipString(text, i) - 1;
-			continue;
-		}
-		if (c === '{') {
-			depth++;
-		} else if (c === '}') {
-			depth--;
-			if (depth === 0) {
-				return i;
-			}
-		}
-	}
-	return -1;
-}
-
-/** 找到与 `(` 配对的 `)` 位置 */
-function findMatchingParen(text: string, open: number): number {
-	let depth = 0;
-	for (let i = open; i < text.length; i++) {
-		const c = text[i];
-		if (c === '"' || c === "'" || c === '`') {
-			i = skipString(text, i) - 1;
-			continue;
-		}
-		if (c === '(') {
-			depth++;
-		} else if (c === ')') {
-			depth--;
-			if (depth === 0) {
-				return i;
-			}
-		}
-	}
-	return -1;
-}
-
-function skipString(text: string, i: number): number {
-	const quote = text[i];
-	i++;
-	while (i < text.length) {
-		const c = text[i];
-		if (c === '\\') {
-			i += 2;
-			continue;
-		}
-		if (c === quote) {
-			return i + 1;
-		}
-		// 单行字符串遇到换行视为未闭合
-		if (c === '\n' && quote !== '`') {
-			return i;
-		}
-		i++;
-	}
-	return i;
 }
 
 /** 取光标处的标识符 */
